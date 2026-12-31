@@ -1,0 +1,1151 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function mainAdminEmail() {
+      return 'floridaroofconsultants@gmail.com';
+    }
+
+    function isMainAdmin() {
+      return isVerified() && request.auth.token.email.lower() == mainAdminEmail();
+    }
+
+    function userDocExists(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid));
+    }
+
+    function getUserDoc(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data;
+    }
+
+    function isUserDocActive(u) {
+      return u.suspended == false && (!('accountStatus' in u) || u.accountStatus == 'active');
+    }
+
+    function isActiveMember() {
+      return isVerified() && (
+        isMainAdmin() ||
+        (userDocExists(request.auth.uid) && isUserDocActive(getUserDoc(request.auth.uid)))
+      );
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        isMainAdmin() ||
+        (userDocExists(request.auth.uid) &&
+          isUserDocActive(getUserDoc(request.auth.uid)) &&
+          getUserDoc(request.auth.uid).role == 'admin')
+      );
+    }
+
+    function isManagerOrAbove() {
+      return isVerified() && (
+        isMainAdmin() ||
+        (userDocExists(request.auth.uid) &&
+          isUserDocActive(getUserDoc(request.auth.uid)) &&
+          getUserDoc(request.auth.uid).role in ['admin', 'manager'])
+      );
+    }
+
+    function isSalesOrAbove() {
+      return isVerified() && (
+        isMainAdmin() ||
+        (userDocExists(request.auth.uid) &&
+          isUserDocActive(getUserDoc(request.auth.uid)) &&
+          getUserDoc(request.auth.uid).role in ['admin', 'manager', 'sales_rep'])
+      );
+    }
+
+    function isTargetMainAdminDoc(data) {
+      return 'email' in data && data.email is string && data.email.lower() == mainAdminEmail();
+    }
+
+    function hasValidOptionalNumber(data, key) {
+      return !(key in data) || data[key] == null || data[key] is number;
+    }
+
+    function hasValidOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function hasValidOptionalProperty(data) {
+      return !('property' in data) || (data.property is map && data.property.keys().size() <= 45);
+    }
+
+    function isSetterAllowedStage(stage) {
+      return stage in [
+        'new_lead',
+        'contact_attempted',
+        'contact_made',
+        'appointment_scheduled',
+        'appointment_confirmed',
+        'lost_not_interested'
+      ];
+    }
+
+    function isValidPipelineStage(stage) {
+      return stage in [
+        'new_lead',
+        'contact_attempted',
+        'contact_made',
+        'appointment_scheduled',
+        'appointment_confirmed',
+        'inspection_completed',
+        'proposal_presented',
+        'contract_signed',
+        'pending_insurance',
+        'approved',
+        'job_scheduled',
+        'job_completed',
+        'lost_not_interested'
+      ];
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'suspended', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'googleId', 'email', 'name', 'photoUrl', 'role',
+          'accountStatus', 'suspended', 'commissionRate',
+          'approvedBy', 'approvedByName', 'approvedAt',
+          'lastLoginAt', 'invited', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && hasValidOptionalString(data, 'googleId', 128)
+        && hasValidOptionalString(data, 'photoUrl', 500)
+        && (!('commissionRate' in data) || (data.commissionRate is number && data.commissionRate >= 0 && data.commissionRate <= 100))
+        && (!('accountStatus' in data) || data.accountStatus in ['pending_approval', 'active', 'deactivated'])
+        && hasValidOptionalString(data, 'approvedBy', 128)
+        && hasValidOptionalString(data, 'approvedByName', 120)
+        && hasValidOptionalString(data, 'approvedAt', 64)
+        && hasValidOptionalString(data, 'lastLoginAt', 64)
+        && (!('invited' in data) || data.invited is bool)
+        && data.role in ['admin', 'manager', 'sales_rep', 'appointment_setter', 'agent']
+        && data.suspended is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDialList(data) {
+      return data.keys().hasAll([
+          'name', 'fileName', 'createdBy', 'createdByName', 'assignedTo',
+          'totalCount', 'pendingCount', 'inProgressCount', 'callbackCount', 'completedCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'fileName', 'createdBy', 'createdByName', 'assignedTo',
+          'totalCount', 'pendingCount', 'inProgressCount', 'callbackCount', 'completedCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.fileName is string && data.fileName.size() <= 200
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() <= 120
+        && data.assignedTo is list && data.assignedTo.size() <= 50
+        && (data.assignedTo.size() == 0 || data.assignedTo[0] is string)
+        && data.totalCount is int && data.totalCount >= 0 && data.totalCount <= 100000
+        && data.pendingCount is int && data.pendingCount >= 0 && data.pendingCount <= 100000
+        && data.inProgressCount is int && data.inProgressCount >= 0 && data.inProgressCount <= 100000
+        && data.callbackCount is int && data.callbackCount >= 0 && data.callbackCount <= 100000
+        && data.completedCount is int && data.completedCount >= 0 && data.completedCount <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidContact(data) {
+      return data.keys().hasAll([
+          'listId', 'name', 'phone', 'email', 'address', 'status', 'outcome',
+          'notes', 'callbackAt', 'appointmentAt', 'attempts', 'claimedBy',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'listId', 'name', 'phone', 'email', 'address', 'lat', 'lng', 'property',
+          'status', 'outcome', 'notes', 'callbackAt', 'appointmentAt',
+          'attempts', 'claimedBy', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.listId)
+        && data.name is string && data.name.size() <= 160
+        && data.phone is string && data.phone.size() >= 3 && data.phone.size() <= 40
+        && data.email is string && data.email.size() <= 200
+        && data.address is string && data.address.size() <= 300
+        && hasValidOptionalNumber(data, 'lat')
+        && hasValidOptionalNumber(data, 'lng')
+        && hasValidOptionalProperty(data)
+        && data.status in ['pending', 'in_progress', 'callback', 'completed']
+        && data.outcome is string && data.outcome.size() <= 40
+        && data.notes is string && data.notes.size() <= 3000
+        && data.callbackAt is string && data.callbackAt.size() <= 64
+        && data.appointmentAt is string && data.appointmentAt.size() <= 64
+        && data.attempts is int && data.attempts >= 0 && data.attempts <= 500
+        && data.claimedBy is string && data.claimedBy.size() <= 128
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCallLog(data) {
+      return data.keys().hasAll([
+          'listId', 'listName', 'contactId', 'contactName', 'to', 'from',
+          'agentId', 'agentName', 'status', 'duration', 'outcome', 'notes',
+          'callbackAt', 'appointmentAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'listId', 'listName', 'contactId', 'contactName', 'to', 'from',
+          'agentId', 'agentName', 'status', 'duration', 'outcome', 'notes',
+          'callbackAt', 'appointmentAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.listId)
+        && data.listName is string && data.listName.size() <= 160
+        && isValidId(data.contactId)
+        && data.contactName is string && data.contactName.size() <= 160
+        && data.to is string && data.to.size() >= 3 && data.to.size() <= 40
+        && data.from is string && data.from.size() <= 40
+        && isValidId(data.agentId)
+        && data.agentName is string && data.agentName.size() <= 120
+        && data.status in ['dialing', 'ringing', 'in_progress', 'completed', 'no_answer', 'busy', 'skipped']
+        && data.duration is int && data.duration >= 0 && data.duration <= 86400
+        && data.outcome is string && data.outcome.size() <= 40
+        && data.notes is string && data.notes.size() <= 3000
+        && data.callbackAt is string && data.callbackAt.size() <= 64
+        && data.appointmentAt is string && data.appointmentAt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLead(data) {
+      return data.keys().hasAll([
+          'contactId', 'listId', 'listName', 'name', 'phone', 'email', 'address',
+          'status', 'outcome', 'notes', 'callbackAt', 'appointmentAt',
+          'agentId', 'agentName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'contactId', 'listId', 'listName', 'name', 'phone', 'email', 'address',
+          'lat', 'lng', 'property', 'status', 'pipelineStage', 'outcome', 'notes',
+          'callbackAt', 'appointmentAt', 'agentId', 'agentName',
+          'submittedBy', 'submittedByName', 'setterId', 'setterName',
+          'assignedBy', 'assignedByName', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.contactId)
+        && isValidId(data.listId)
+        && data.listName is string && data.listName.size() <= 160
+        && data.name is string && data.name.size() <= 160
+        && data.phone is string && data.phone.size() >= 3 && data.phone.size() <= 40
+        && data.email is string && data.email.size() <= 200
+        && data.address is string && data.address.size() <= 300
+        && hasValidOptionalNumber(data, 'lat')
+        && hasValidOptionalNumber(data, 'lng')
+        && hasValidOptionalProperty(data)
+        && data.status in ['new', 'contacted', 'callback', 'appointment', 'won', 'lost']
+        && (!('pipelineStage' in data) || isValidPipelineStage(data.pipelineStage))
+        && data.outcome is string && data.outcome.size() <= 40
+        && data.notes is string && data.notes.size() <= 3000
+        && data.callbackAt is string && data.callbackAt.size() <= 64
+        && data.appointmentAt is string && data.appointmentAt.size() <= 64
+        && isValidId(data.agentId)
+        && data.agentName is string && data.agentName.size() <= 120
+        && hasValidOptionalString(data, 'submittedBy', 128)
+        && hasValidOptionalString(data, 'submittedByName', 120)
+        && hasValidOptionalString(data, 'setterId', 128)
+        && hasValidOptionalString(data, 'setterName', 120)
+        && hasValidOptionalString(data, 'assignedBy', 128)
+        && hasValidOptionalString(data, 'assignedByName', 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStageHistoryEntry(data) {
+      return data.keys().hasAll([
+          'leadId', 'previousStage', 'newStage', 'previousStatus', 'newStatus',
+          'changedBy', 'changedByName', 'changedByRole', 'notes', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'leadId', 'previousStage', 'newStage', 'previousStatus', 'newStatus',
+          'changedBy', 'changedByName', 'changedByRole', 'notes', 'createdAt'
+        ])
+        && isValidId(data.leadId)
+        && data.previousStage is string && data.previousStage.size() <= 60
+        && isValidPipelineStage(data.newStage)
+        && data.previousStatus is string && data.previousStatus.size() <= 40
+        && data.newStatus in ['new', 'contacted', 'callback', 'appointment', 'won', 'lost']
+        && isValidId(data.changedBy)
+        && data.changedByName is string && data.changedByName.size() <= 120
+        && data.changedByRole is string && data.changedByRole.size() <= 40
+        && data.notes is string && data.notes.size() <= 2000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFinancialAdjustment(data) {
+      return data.keys().hasAll([
+          'targetType', 'targetId', 'targetLabel', 'field',
+          'originalValue', 'newValue', 'reason',
+          'adjustedBy', 'adjustedByName', 'adjustedByRole', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'targetType', 'targetId', 'targetLabel', 'field',
+          'originalValue', 'newValue', 'reason',
+          'adjustedBy', 'adjustedByName', 'adjustedByRole', 'createdAt'
+        ])
+        && data.targetType in ['job', 'estimate', 'revenue_total', 'commission', 'company_report']
+        && data.targetId is string && data.targetId.size() <= 128
+        && data.targetLabel is string && data.targetLabel.size() >= 1 && data.targetLabel.size() <= 180
+        && data.field is string && data.field.size() >= 1 && data.field.size() <= 80
+        && data.originalValue is number
+        && data.newValue is number
+        && data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 1000
+        && isValidId(data.adjustedBy)
+        && data.adjustedByName is string && data.adjustedByName.size() <= 120
+        && data.adjustedByRole in ['admin', 'manager']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'action', 'category', 'actorId', 'actorEmail', 'actorName', 'actorRole',
+          'targetType', 'targetId', 'targetLabel', 'details', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'action', 'category', 'actorId', 'actorEmail', 'actorName', 'actorRole',
+          'targetType', 'targetId', 'targetLabel', 'details', 'metadata', 'createdAt'
+        ])
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data.category in ['auth', 'employee', 'lead', 'financial', 'settings', 'security']
+        && isValidId(data.actorId)
+        && data.actorEmail is string && data.actorEmail.size() <= 200
+        && data.actorName is string && data.actorName.size() <= 120
+        && data.actorRole is string && data.actorRole.size() <= 40
+        && data.targetType is string && data.targetType.size() <= 60
+        && data.targetId is string && data.targetId.size() <= 128
+        && data.targetLabel is string && data.targetLabel.size() <= 200
+        && data.details is string && data.details.size() <= 1200
+        && (!('metadata' in data) || (data.metadata is map && data.metadata.keys().size() <= 16))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAttachment(data) {
+      return data.keys().hasAll([
+          'contactId', 'fileName', 'mimeType', 'size', 'dataUrl',
+          'uploadedBy', 'uploadedByName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'contactId', 'fileName', 'mimeType', 'size', 'dataUrl',
+          'uploadedBy', 'uploadedByName', 'createdAt'
+        ])
+        && isValidId(data.contactId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120
+        && data.size is int && data.size >= 0 && data.size <= 300000
+        && data.dataUrl is string && data.dataUrl.size() >= 1 && data.dataUrl.size() <= 350000
+        && isValidId(data.uploadedBy)
+        && data.uploadedByName is string && data.uploadedByName.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWorkspaceSetting(data) {
+      return data.keys().hasAll(['aiProvider', 'defaultCallerId', 'callerIds', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['aiProvider', 'defaultCallerId', 'callerIds', 'tradeId', 'companyName', 'compliance', 'updatedBy', 'updatedAt'])
+        && data.aiProvider in ['gemini_conversational', 'gemini_concise']
+        && data.defaultCallerId is string && data.defaultCallerId.size() <= 40
+        && data.callerIds is list && data.callerIds.size() <= 20
+        && (data.callerIds.size() == 0 || data.callerIds[0] is string)
+        && (!('tradeId' in data) || (data.tradeId is string && data.tradeId.size() <= 60))
+        && (!('companyName' in data) || (data.companyName is string && data.companyName.size() <= 140))
+        && (!('compliance' in data) || (data.compliance is map && data.compliance.keys().size() <= 10))
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEstimate(data) {
+      return data.keys().hasAll([
+          'leadId', 'leadName', 'address', 'tradeId', 'title', 'lineItems',
+          'subtotal', 'taxRate', 'total', 'depositAmount', 'depositPaid',
+          'status', 'signedBy', 'signedAt', 'notes', 'createdBy', 'createdByName',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'leadId', 'leadName', 'address', 'tradeId', 'title', 'lineItems',
+          'subtotal', 'taxRate', 'total', 'depositAmount', 'depositPaid',
+          'status', 'signedBy', 'signedAt', 'notes', 'createdBy', 'createdByName',
+          'createdAt', 'updatedAt'
+        ])
+        && data.leadId is string && data.leadId.size() <= 128
+        && data.leadName is string && data.leadName.size() >= 1 && data.leadName.size() <= 160
+        && data.address is string && data.address.size() <= 300
+        && data.tradeId is string && data.tradeId.size() <= 60
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
+        && data.lineItems is list && data.lineItems.size() <= 40
+        && data.subtotal is number && data.subtotal >= 0
+        && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 50
+        && data.total is number && data.total >= 0
+        && data.depositAmount is number && data.depositAmount >= 0
+        && data.depositPaid is bool
+        && data.status in ['draft', 'sent', 'viewed', 'signed', 'declined']
+        && data.signedBy is string && data.signedBy.size() <= 160
+        && data.signedAt is string && data.signedAt.size() <= 64
+        && data.notes is string && data.notes.size() <= 2000
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJob(data) {
+      return data.keys().hasAll([
+          'leadId', 'estimateId', 'customerName', 'address', 'tradeId', 'title',
+          'stage', 'scheduledDate', 'assignedToName', 'crewNotes', 'jobValue',
+          'commissionRate', 'commissionAmount', 'paymentStatus', 'progressPct',
+          'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'leadId', 'estimateId', 'customerName', 'address', 'tradeId', 'title',
+          'stage', 'scheduledDate', 'assignedToName', 'crewNotes', 'jobValue',
+          'commissionRate', 'commissionAmount', 'paymentStatus', 'progressPct',
+          'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.leadId is string && data.leadId.size() <= 128
+        && data.estimateId is string && data.estimateId.size() <= 128
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 160
+        && data.address is string && data.address.size() <= 300
+        && data.tradeId is string && data.tradeId.size() <= 60
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
+        && data.stage in ['scheduled', 'in_progress', 'inspection', 'completed', 'invoiced']
+        && data.scheduledDate is string && data.scheduledDate.size() <= 64
+        && data.assignedToName is string && data.assignedToName.size() <= 120
+        && data.crewNotes is string && data.crewNotes.size() <= 2000
+        && data.jobValue is number && data.jobValue >= 0
+        && data.commissionRate is number && data.commissionRate >= 0 && data.commissionRate <= 100
+        && data.commissionAmount is number && data.commissionAmount >= 0
+        && data.paymentStatus in ['unpaid', 'deposit_paid', 'paid']
+        && data.progressPct is int && data.progressPct >= 0 && data.progressPct <= 100
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSmsCampaign(data) {
+      return data.keys().hasAll([
+          'name', 'listId', 'listName', 'audienceFilter', 'fromNumber', 'messageTemplate',
+          'deliveryMode', 'status', 'totalRecipients', 'sentCount', 'failedCount',
+          'skippedDncCount', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'listId', 'listName', 'audienceFilter', 'fromNumber', 'messageTemplate',
+          'deliveryMode', 'status', 'totalRecipients', 'sentCount', 'failedCount',
+          'skippedDncCount', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.listId is string && data.listId.size() <= 128
+        && data.listName is string && data.listName.size() >= 1 && data.listName.size() <= 160
+        && data.audienceFilter in ['all', 'pending', 'callback', 'no_answer', 'leads_only']
+        && data.fromNumber is string && data.fromNumber.size() >= 3 && data.fromNumber.size() <= 40
+        && data.messageTemplate is string && data.messageTemplate.size() >= 1 && data.messageTemplate.size() <= 1000
+        && data.deliveryMode in ['twilio_live', 'simulated']
+        && data.status in ['sending', 'completed']
+        && data.totalRecipients is int && data.totalRecipients >= 0 && data.totalRecipients <= 10000
+        && data.sentCount is int && data.sentCount >= 0 && data.sentCount <= 10000
+        && data.failedCount is int && data.failedCount >= 0 && data.failedCount <= 10000
+        && data.skippedDncCount is int && data.skippedDncCount >= 0 && data.skippedDncCount <= 10000
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSmsMessage(data) {
+      return data.keys().hasAll([
+          'campaignId', 'contactId', 'contactName', 'to', 'body', 'status',
+          'providerSid', 'errorMessage', 'createdBy', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'campaignId', 'contactId', 'contactName', 'to', 'body', 'status',
+          'providerSid', 'errorMessage', 'createdBy', 'createdAt'
+        ])
+        && isValidId(data.campaignId)
+        && isValidId(data.contactId)
+        && data.contactName is string && data.contactName.size() <= 160
+        && data.to is string && data.to.size() >= 3 && data.to.size() <= 40
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1200
+        && data.status in ['queued', 'sent', 'simulated', 'failed', 'skipped_dnc']
+        && data.providerSid is string && data.providerSid.size() <= 128
+        && data.errorMessage is string && data.errorMessage.size() <= 300
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSmsTemplate(data) {
+      return data.keys().hasAll([
+          'name', 'category', 'body', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'category', 'body', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.category in ['storm_alert', 'follow_up', 'appointment_reminder', 're_engagement']
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1000
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentPresence(data) {
+      return data.keys().hasAll([
+          'uid', 'name', 'role', 'status', 'activeCallId',
+          'activeContactName', 'activePhone', 'activeListName',
+          'activeLineCount', 'dialMode', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'name', 'role', 'status', 'activeCallId',
+          'activeContactName', 'activePhone', 'activeListName',
+          'activeLineCount', 'dialMode', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.role in ['admin', 'manager', 'sales_rep', 'appointment_setter', 'agent']
+        && data.status in ['available', 'ringing', 'on_call', 'wrap_up', 'break', 'offline']
+        && data.activeCallId is string && data.activeCallId.size() <= 128
+        && data.activeContactName is string && data.activeContactName.size() <= 160
+        && data.activePhone is string && data.activePhone.size() <= 40
+        && data.activeListName is string && data.activeListName.size() <= 160
+        && data.activeLineCount is int && data.activeLineCount >= 0 && data.activeLineCount <= 4
+        && data.dialMode in ['', 'predictive', 'progressive', 'preview']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScrapedPermit(data) {
+      return data.keys().hasAll([
+          'countyId', 'countyName', 'permitNumber', 'issuedDate',
+          'propertyAddress', 'city', 'ownerName', 'estimatedValue',
+          'description', 'permitType', 'contractorName', 'contractorLicense',
+          'contractorPhone', 'parcelOrFolio', 'propertyClass', 'status',
+          'sourceUrl', 'scrapedAt', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'countyId', 'countyName', 'permitNumber', 'issuedDate',
+          'propertyAddress', 'city', 'ownerName', 'estimatedValue',
+          'description', 'permitType', 'contractorName', 'contractorLicense',
+          'contractorPhone', 'parcelOrFolio', 'propertyClass', 'status',
+          'lat', 'lng', 'sourceUrl', 'scrapedAt', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.countyId in ['miami-dade', 'orlando', 'volusia', 'seminole']
+        && data.countyName is string && data.countyName.size() >= 1 && data.countyName.size() <= 100
+        && data.permitNumber is string && data.permitNumber.size() >= 1 && data.permitNumber.size() <= 64
+        && data.issuedDate is string && data.issuedDate.size() == 10 && data.issuedDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.propertyAddress is string && data.propertyAddress.size() >= 1 && data.propertyAddress.size() <= 240
+        && data.city is string && data.city.size() <= 80
+        && data.ownerName is string && data.ownerName.size() <= 140
+        && data.estimatedValue is number && data.estimatedValue >= 0 && data.estimatedValue <= 100000000
+        && data.description is string && data.description.size() <= 260
+        && data.permitType is string && data.permitType.size() <= 60
+        && data.contractorName is string && data.contractorName.size() <= 140
+        && data.contractorLicense is string && data.contractorLicense.size() <= 50
+        && data.contractorPhone is string && data.contractorPhone.size() <= 40
+        && data.parcelOrFolio is string && data.parcelOrFolio.size() <= 60
+        && data.propertyClass is string && data.propertyClass.size() <= 60
+        && data.status is string && data.status.size() <= 50
+        && (!('lat' in data) || data.lat == null || (data.lat is number && data.lat >= -90 && data.lat <= 90))
+        && (!('lng' in data) || data.lng == null || (data.lng is number && data.lng >= -180 && data.lng <= 180))
+        && data.sourceUrl is string && data.sourceUrl.size() <= 240 && data.sourceUrl.matches('^https://.*')
+        && data.scrapedAt is string && data.scrapedAt.size() <= 64
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. Users collection (RBAC + Main Admin Protection + Main-Admin-Only Delete)
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (isOwner(userId) || isManagerOrAbove());
+      allow list: if isManagerOrAbove();
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().suspended == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          // Self-signup via Google Auth
+          (isOwner(userId)
+            && incoming().email.lower() == request.auth.token.email.lower()
+            && (
+              (isMainAdmin()
+                && incoming().role == 'admin'
+                && incoming().accountStatus == 'active') ||
+              (!isMainAdmin()
+                && incoming().role == 'appointment_setter'
+                && incoming().accountStatus == 'pending_approval')
+            )) ||
+          // Admin pre-authorizing / adding a non-main-admin employee record
+          (isAdmin()
+            && !isTargetMainAdminDoc(incoming())
+            && incoming().role in ['admin', 'manager', 'sales_rep', 'appointment_setter']
+            && incoming().accountStatus in ['pending_approval', 'active'])
+        );
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Nobody except the main admin can modify the main admin account
+          (!isTargetMainAdminDoc(existing()) || isMainAdmin())
+        )
+        && (
+          // Main admin or promoted admin updating employee fields (main admin cannot be demoted or deactivated)
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'role', 'accountStatus', 'suspended', 'commissionRate',
+              'approvedBy', 'approvedByName', 'approvedAt',
+              'name', 'photoUrl', 'googleId', 'lastLoginAt', 'invited', 'updatedAt'
+            ])
+            && (!isTargetMainAdminDoc(existing()) || (
+              incoming().role == 'admin' &&
+              incoming().suspended == false &&
+              (!('accountStatus' in incoming()) || incoming().accountStatus == 'active')
+            ))) ||
+          // Manager can activate/deactivate non-admin, non-main-admin employees only
+          (isManagerOrAbove()
+            && !isAdmin()
+            && existing().role != 'admin'
+            && !isTargetMainAdminDoc(existing())
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'accountStatus', 'suspended', 'approvedBy', 'approvedByName', 'approvedAt', 'updatedAt'
+            ])) ||
+          // Owner updating own non-privileged profile details
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().suspended == existing().suspended
+            && (!('accountStatus' in existing()) || incoming().accountStatus == existing().accountStatus)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'photoUrl', 'googleId', 'lastLoginAt', 'updatedAt'
+            ]))
+        );
+      // CRITICAL SECURITY RULE: Only floridaroofconsultants@gmail.com can permanently delete staff accounts
+      allow delete: if isMainAdmin()
+        && isValidId(userId)
+        && userId != request.auth.uid
+        && !isTargetMainAdminDoc(existing());
+    }
+
+    // 2. Dialing Lists & nested Contacts
+    match /lists/{listId} {
+      function canAccessListData(listData) {
+        return isManagerOrAbove() || (
+          isActiveMember() && (
+            listData.createdBy == request.auth.uid ||
+            request.auth.uid in listData.assignedTo
+          )
+        );
+      }
+
+      allow get: if isValidId(listId) && canAccessListData(existing());
+      allow list: if isManagerOrAbove() || (
+        isActiveMember() && (
+          resource.data.createdBy == request.auth.uid ||
+          request.auth.uid in resource.data.assignedTo
+        )
+      );
+      allow create: if isActiveMember()
+        && isValidId(listId)
+        && isValidDialList(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isActiveMember()
+        && isValidId(listId)
+        && isValidDialList(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isManagerOrAbove() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'assignedTo', 'totalCount', 'pendingCount', 'inProgressCount', 'callbackCount', 'completedCount', 'updatedAt'])) ||
+          (canAccessListData(existing()) && incoming().diff(existing()).affectedKeys().hasOnly(['totalCount', 'pendingCount', 'inProgressCount', 'callbackCount', 'completedCount', 'updatedAt']))
+        );
+      allow delete: if isValidId(listId) && isMainAdmin();
+
+      match /contacts/{contactId} {
+        function parentListExists() {
+          return exists(/databases/$(database)/documents/lists/$(listId));
+        }
+
+        function canAccessParentList() {
+          return parentListExists() && (
+            isManagerOrAbove() ||
+            get(/databases/$(database)/documents/lists/$(listId)).data.createdBy == request.auth.uid ||
+            request.auth.uid in get(/databases/$(database)/documents/lists/$(listId)).data.assignedTo
+          );
+        }
+
+        allow get: if isActiveMember() && isValidId(listId) && isValidId(contactId) && canAccessParentList();
+        allow list: if isActiveMember() && isValidId(listId) && canAccessParentList();
+        allow create: if isActiveMember()
+          && isValidId(listId)
+          && isValidId(contactId)
+          && isValidContact(incoming())
+          && incoming().listId == listId
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canAccessParentList();
+        allow update: if isActiveMember()
+          && isValidId(listId)
+          && isValidId(contactId)
+          && isValidContact(incoming())
+          && incoming().listId == existing().listId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && canAccessParentList()
+          && (
+            (isManagerOrAbove() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'email', 'address', 'lat', 'lng', 'status', 'outcome', 'notes', 'callbackAt', 'appointmentAt', 'attempts', 'claimedBy', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'outcome', 'notes', 'callbackAt', 'appointmentAt', 'attempts', 'claimedBy', 'lat', 'lng', 'updatedAt'])
+          );
+        allow delete: if isValidId(listId) && isValidId(contactId) && isMainAdmin();
+      }
+    }
+
+    // 3. Call History
+    match /calls/{callId} {
+      allow get: if isValidId(callId) && (isManagerOrAbove() || (isActiveMember() && existing().agentId == request.auth.uid));
+      allow list: if isManagerOrAbove() || (isActiveMember() && resource.data.agentId == request.auth.uid);
+      allow create: if isActiveMember()
+        && isValidId(callId)
+        && isValidCallLog(incoming())
+        && incoming().agentId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/lists/$(incoming().listId));
+      allow update: if isActiveMember()
+        && isValidId(callId)
+        && isValidCallLog(incoming())
+        && incoming().listId == existing().listId
+        && incoming().contactId == existing().contactId
+        && incoming().agentId == existing().agentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isManagerOrAbove() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'duration', 'outcome', 'notes', 'callbackAt', 'appointmentAt', 'updatedAt'])) ||
+          (existing().agentId == request.auth.uid
+            && existing().status != 'completed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'duration', 'outcome', 'notes', 'callbackAt', 'appointmentAt', 'updatedAt']))
+        );
+      allow delete: if isMainAdmin() && isValidId(callId);
+    }
+
+    // 4. Leads Pipeline & Immutable Stage History
+    match /leads/{leadId} {
+      function isLeadOwner(data) {
+        return data.agentId == request.auth.uid
+          || (('submittedBy' in data) && data.submittedBy == request.auth.uid)
+          || (('setterId' in data) && data.setterId == request.auth.uid);
+      }
+
+      allow get: if isValidId(leadId) && (isManagerOrAbove() || (isActiveMember() && isLeadOwner(existing())));
+      allow list: if isManagerOrAbove() || (isActiveMember() && isLeadOwner(resource.data));
+      allow create: if isActiveMember()
+        && isValidId(leadId)
+        && isValidLead(incoming())
+        && (incoming().agentId == request.auth.uid || isManagerOrAbove())
+        && (!('pipelineStage' in incoming()) || isSalesOrAbove() || isSetterAllowedStage(incoming().pipelineStage))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isActiveMember()
+        && isValidId(leadId)
+        && isValidLead(incoming())
+        && incoming().contactId == existing().contactId
+        && incoming().listId == existing().listId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Manager & Admin: full edit including reassignment and all 13 stages
+          (isManagerOrAbove() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'pipelineStage', 'outcome', 'notes', 'callbackAt', 'appointmentAt',
+            'agentId', 'agentName', 'setterId', 'setterName', 'assignedBy', 'assignedByName',
+            'lat', 'lng', 'property', 'name', 'phone', 'email', 'address', 'updatedAt'
+          ])) ||
+          // Sales Rep: assigned lead, no reassignment, all 13 stages
+          (isSalesOrAbove()
+            && isLeadOwner(existing())
+            && incoming().agentId == existing().agentId
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'pipelineStage', 'outcome', 'notes', 'callbackAt', 'appointmentAt',
+              'lat', 'lng', 'property', 'name', 'phone', 'email', 'address', 'updatedAt'
+            ])) ||
+          // Appointment Setter: assigned/submitted lead, no reassignment, restricted to authorized stages
+          (!isSalesOrAbove()
+            && isLeadOwner(existing())
+            && incoming().agentId == existing().agentId
+            && (!('pipelineStage' in incoming()) || isSetterAllowedStage(incoming().pipelineStage))
+            && incoming().status in ['new', 'contacted', 'callback', 'appointment', 'lost']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'pipelineStage', 'outcome', 'notes', 'callbackAt', 'appointmentAt',
+              'lat', 'lng', 'property', 'name', 'phone', 'email', 'address', 'updatedAt'
+            ]))
+        );
+      // CRITICAL SECURITY RULE: Only floridaroofconsultants@gmail.com can permanently delete leads
+      allow delete: if isMainAdmin() && isValidId(leadId);
+
+      // Immutable Stage History timeline
+      match /stageHistory/{historyId} {
+        allow get, list: if isValidId(leadId) && (
+          isManagerOrAbove() ||
+          (isActiveMember() && exists(/databases/$(database)/documents/leads/$(leadId)) && isLeadOwner(get(/databases/$(database)/documents/leads/$(leadId)).data))
+        );
+        allow create: if isActiveMember()
+          && isValidId(leadId)
+          && isValidId(historyId)
+          && isValidStageHistoryEntry(incoming())
+          && incoming().leadId == leadId
+          && incoming().changedBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && (isSalesOrAbove() || isSetterAllowedStage(incoming().newStage));
+        allow update, delete: if false;
+      }
+    }
+
+    // 5. Contact Attachments
+    match /attachments/{attachmentId} {
+      allow get: if isValidId(attachmentId) && (isManagerOrAbove() || (isActiveMember() && existing().uploadedBy == request.auth.uid));
+      allow list: if isManagerOrAbove() || (isActiveMember() && resource.data.uploadedBy == request.auth.uid);
+      allow create: if isActiveMember()
+        && isValidId(attachmentId)
+        && isValidAttachment(incoming())
+        && incoming().uploadedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow delete: if isValidId(attachmentId) && isMainAdmin();
+    }
+
+    // 6. Workspace Settings (Admin only for writes)
+    match /workspaceSettings/{settingId} {
+      allow get: if isActiveMember() && settingId == 'config';
+      allow create: if isAdmin()
+        && settingId == 'config'
+        && isValidWorkspaceSetting(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && settingId == 'config'
+        && isValidWorkspaceSetting(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['aiProvider', 'defaultCallerId', 'callerIds', 'tradeId', 'companyName', 'compliance', 'updatedBy', 'updatedAt']);
+    }
+
+    // 6b. Estimates & Proposals (Setters blocked; financial fields locked to Manager/Admin on update)
+    match /estimates/{estimateId} {
+      allow get: if isValidId(estimateId) && (isManagerOrAbove() || (isSalesOrAbove() && existing().createdBy == request.auth.uid));
+      allow list: if isManagerOrAbove() || (isSalesOrAbove() && resource.data.createdBy == request.auth.uid);
+      allow create: if isSalesOrAbove()
+        && isValidId(estimateId)
+        && isValidEstimate(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSalesOrAbove()
+        && isValidId(estimateId)
+        && isValidEstimate(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isManagerOrAbove() ||
+          (existing().createdBy == request.auth.uid
+            && !incoming().diff(existing()).affectedKeys().hasAny(['subtotal', 'taxRate', 'total', 'depositAmount', 'depositPaid']))
+        );
+      allow delete: if isMainAdmin() && isValidId(estimateId);
+    }
+
+    // 6c. Projects & Field Jobs (Setters blocked; financial fields locked to Manager/Admin on update)
+    match /jobs/{jobId} {
+      allow get: if isValidId(jobId) && (isManagerOrAbove() || (isSalesOrAbove() && existing().createdBy == request.auth.uid));
+      allow list: if isManagerOrAbove() || (isSalesOrAbove() && resource.data.createdBy == request.auth.uid);
+      allow create: if isSalesOrAbove()
+        && isValidId(jobId)
+        && isValidJob(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSalesOrAbove()
+        && isValidId(jobId)
+        && isValidJob(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isManagerOrAbove() ||
+          (existing().createdBy == request.auth.uid
+            && !incoming().diff(existing()).affectedKeys().hasAny(['jobValue', 'commissionRate', 'commissionAmount', 'paymentStatus']))
+        );
+      allow delete: if isMainAdmin() && isValidId(jobId);
+    }
+
+    // 6d. Audited Financial Adjustments (Manager & Admin append-only, immutable)
+    match /financialAdjustments/{adjustmentId} {
+      allow get, list: if isManagerOrAbove();
+      allow create: if isManagerOrAbove()
+        && isValidId(adjustmentId)
+        && isValidFinancialAdjustment(incoming())
+        && incoming().adjustedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && (isAdmin() ? incoming().adjustedByRole == 'admin' : incoming().adjustedByRole == 'manager');
+      allow update, delete: if false;
+    }
+
+    // 6e. Security & Activity Audit Logs (Append-only; readable strictly by Admins)
+    match /auditLogs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isVerified()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().actorId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // 7. Mass SMS Marketing Campaigns & nested Messages
+    match /smsCampaigns/{campaignId} {
+      allow get: if isValidId(campaignId) && (isManagerOrAbove() || (isActiveMember() && existing().createdBy == request.auth.uid));
+      allow list: if isManagerOrAbove() || (isActiveMember() && resource.data.createdBy == request.auth.uid);
+      allow create: if isActiveMember()
+        && isValidId(campaignId)
+        && isValidSmsCampaign(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isActiveMember()
+        && isValidId(campaignId)
+        && isValidSmsCampaign(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isManagerOrAbove() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'sentCount', 'failedCount', 'skippedDncCount', 'updatedAt'])) ||
+          (existing().createdBy == request.auth.uid
+            && existing().status != 'completed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'sentCount', 'failedCount', 'skippedDncCount', 'updatedAt']))
+        );
+      allow delete: if isValidId(campaignId) && isMainAdmin();
+
+      match /messages/{messageId} {
+        function parentCampaignExists() {
+          return exists(/databases/$(database)/documents/smsCampaigns/$(campaignId));
+        }
+
+        function canAccessParentCampaign() {
+          return parentCampaignExists() && (
+            isManagerOrAbove() ||
+            get(/databases/$(database)/documents/smsCampaigns/$(campaignId)).data.createdBy == request.auth.uid
+          );
+        }
+
+        allow get: if isActiveMember() && isValidId(campaignId) && isValidId(messageId) && canAccessParentCampaign();
+        allow list: if isActiveMember() && isValidId(campaignId) && canAccessParentCampaign();
+        allow create: if isActiveMember()
+          && isValidId(campaignId)
+          && isValidId(messageId)
+          && isValidSmsMessage(incoming())
+          && incoming().campaignId == campaignId
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && canAccessParentCampaign();
+        allow delete: if isValidId(campaignId) && isValidId(messageId) && isMainAdmin();
+      }
+    }
+
+    // 8. Reusable SMS Marketing Templates
+    match /smsTemplates/{templateId} {
+      allow get: if isValidId(templateId) && (isManagerOrAbove() || (isActiveMember() && existing().createdBy == request.auth.uid));
+      allow list: if isManagerOrAbove() || (isActiveMember() && resource.data.createdBy == request.auth.uid);
+      allow create: if isActiveMember()
+        && isValidId(templateId)
+        && isValidSmsTemplate(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isActiveMember()
+        && isValidId(templateId)
+        && isValidSmsTemplate(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isManagerOrAbove() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'body', 'updatedAt'])) ||
+          (existing().createdBy == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'body', 'updatedAt']))
+        );
+      allow delete: if isValidId(templateId) && isMainAdmin();
+    }
+
+    // 9. Real-time Agent Presence & Availability
+    match /agentPresence/{userId} {
+      allow get: if isActiveMember() && isValidId(userId) && (isOwner(userId) || isManagerOrAbove());
+      allow list: if isManagerOrAbove();
+      allow create: if isActiveMember()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidAgentPresence(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().updatedAt == request.time
+        && (isManagerOrAbove()
+          ? incoming().role in ['admin', 'manager', 'sales_rep', 'appointment_setter', 'agent']
+          : incoming().role in ['sales_rep', 'appointment_setter', 'agent']);
+      allow update: if isActiveMember()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidAgentPresence(incoming())
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (isAdmin() ? incoming().role in ['admin', 'manager', 'sales_rep', 'appointment_setter', 'agent'] : incoming().role == existing().role);
+      allow delete: if isMainAdmin() && isValidId(userId);
+    }
+
+    // 10. Archived County Re-Roof Permits (Nightly Midnight Scraper)
+    match /scrapedPermits/{permitId} {
+      allow get: if isValidId(permitId) && (isManagerOrAbove() || (isActiveMember() && existing().createdBy == request.auth.uid));
+      allow list: if isManagerOrAbove() || (isActiveMember() && resource.data.createdBy == request.auth.uid);
+      allow create: if isActiveMember()
+        && isValidId(permitId)
+        && isValidScrapedPermit(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isActiveMember()
+        && isValidId(permitId)
+        && isValidScrapedPermit(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isManagerOrAbove() || existing().createdBy == request.auth.uid);
+      allow delete: if isMainAdmin() && isValidId(permitId);
+    }
+
+    // 11. External CRM & Canvassing Tool API Integrations (no raw secrets stored in Firestore)
+    function isValidExternalIntegration(data) {
+      return data.keys().hasAll([
+          'category', 'providerId', 'providerName', 'enabled', 'baseUrl', 'webhookUrl',
+          'authType', 'authHeaderName', 'syncMode', 'events', 'targetPipelineStage',
+          'targetListId', 'qualifiedDispositions', 'fieldMappings', 'autoCreateLead',
+          'updatedBy', 'updatedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'category', 'providerId', 'providerName', 'enabled', 'baseUrl', 'webhookUrl',
+          'authType', 'authHeaderName', 'syncMode', 'events', 'targetPipelineStage',
+          'targetListId', 'qualifiedDispositions', 'fieldMappings', 'autoCreateLead',
+          'lastTestedAt', 'lastTestOk', 'lastTestMessage', 'lastSyncAt',
+          'updatedBy', 'updatedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.category in ['crm', 'canvassing']
+        && data.providerId is string && data.providerId.size() <= 64
+        && data.providerName is string && data.providerName.size() >= 1 && data.providerName.size() <= 120
+        && data.enabled is bool
+        && data.baseUrl is string && data.baseUrl.size() <= 300
+        && (data.baseUrl == '' || data.baseUrl.matches('^https?://.*'))
+        && data.webhookUrl is string && data.webhookUrl.size() <= 400
+        && (data.webhookUrl == '' || data.webhookUrl.matches('^https?://.*'))
+        && data.authType in ['api_key', 'bearer', 'basic', 'webhook_secret']
+        && data.authHeaderName is string && data.authHeaderName.size() <= 64
+        && data.syncMode in ['two_way', 'push_only', 'pull_only']
+        && data.events is list && data.events.size() <= 12
+        && (data.events.size() == 0 || data.events[0] is string)
+        && data.targetPipelineStage is string && data.targetPipelineStage.size() <= 64
+        && data.targetListId is string && data.targetListId.size() <= 128
+        && data.qualifiedDispositions is list && data.qualifiedDispositions.size() <= 20
+        && (data.qualifiedDispositions.size() == 0 || data.qualifiedDispositions[0] is string)
+        && data.fieldMappings is map && data.fieldMappings.keys().size() <= 25
+        && data.autoCreateLead is bool
+        && hasValidOptionalString(data, 'lastTestedAt', 64)
+        && (!('lastTestOk' in data) || data.lastTestOk == null || data.lastTestOk is bool)
+        && hasValidOptionalString(data, 'lastTestMessage', 300)
+        && hasValidOptionalString(data, 'lastSyncAt', 64)
+        && isValidId(data.updatedBy)
+        && data.updatedByName is string && data.updatedByName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIntegrationSyncLog(data) {
+      return data.keys().hasAll([
+          'category', 'direction', 'action', 'status', 'httpStatus',
+          'target', 'summary', 'recordsAffected', 'actorId', 'actorName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'category', 'direction', 'action', 'status', 'httpStatus',
+          'target', 'summary', 'recordsAffected', 'actorId', 'actorName', 'createdAt'
+        ])
+        && data.category in ['crm', 'canvassing']
+        && data.direction in ['inbound', 'outbound', 'test']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data.status in ['success', 'warning', 'error']
+        && data.httpStatus is int && data.httpStatus >= 0 && data.httpStatus <= 599
+        && data.target is string && data.target.size() <= 240
+        && data.summary is string && data.summary.size() <= 600
+        && data.recordsAffected is int && data.recordsAffected >= 0 && data.recordsAffected <= 10000
+        && isValidId(data.actorId)
+        && data.actorName is string && data.actorName.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    match /externalIntegrations/{integrationId} {
+      allow get, list: if isManagerOrAbove() && isValidId(integrationId);
+      allow create: if isManagerOrAbove()
+        && integrationId in ['crm_api', 'canvassing_api']
+        && isValidExternalIntegration(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isManagerOrAbove()
+        && integrationId in ['crm_api', 'canvassing_api']
+        && isValidExternalIntegration(incoming())
+        && incoming().category == existing().category
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isMainAdmin() && integrationId in ['crm_api', 'canvassing_api'];
+    }
+
+    // 12. External Integration Sync Activity Logs (Append-only; Manager & Admin read/create)
+    match /integrationSyncLogs/{logId} {
+      allow get, list: if isManagerOrAbove();
+      allow create: if isManagerOrAbove()
+        && isValidId(logId)
+        && isValidIntegrationSyncLog(incoming())
+        && incoming().actorId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}
