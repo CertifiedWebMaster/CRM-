@@ -69,10 +69,14 @@ import type {
   SmsAudienceFilter,
   SmsCampaign,
   SmsDeliveryMode,
+  SmsDirection,
   SmsMessage,
   SmsMessageStatus,
   SmsTemplate,
   SmsTemplateCategory,
+  SmsThread,
+  SmsThreadMessage,
+  SmsThreadMessageStatus,
   TradeId,
   UserProfile,
   UserRole,
@@ -3586,6 +3590,482 @@ export async function createIntegrationSyncLog(
   }
 }
 
+// -------- TWO-WAY SMS INBOX THREADS & MESSAGES --------
 
+export const OPT_OUT_KEYWORD_RE = /^(stop|stopall|unsubscribe|cancel|end|quit)\s*[.!?]*$/i;
+export const OPT_IN_KEYWORD_RE = /^(start|unstop|yes)\s*[.!?]*$/i;
 
+const VALID_THREAD_MESSAGE_STATUSES = new Set<SmsThreadMessageStatus>([
+  'received',
+  'queued',
+  'sending',
+  'sent',
+  'delivered',
+  'undelivered',
+  'failed',
+  'read',
+  'accepted',
+  'scheduled',
+  'canceled',
+]);
 
+function normalizeThreadMessageStatus(
+  raw: string,
+  direction: SmsDirection
+): SmsThreadMessageStatus {
+  const lowered = String(raw || '').trim().toLowerCase() as SmsThreadMessageStatus;
+  if (VALID_THREAD_MESSAGE_STATUSES.has(lowered)) return lowered;
+  return direction === 'inbound' ? 'received' : 'queued';
+}
+
+function sanitizeDocId(raw: string, fallbackPrefix: string): string {
+  const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  return cleaned.length > 0 ? cleaned : makeId(fallbackPrefix);
+}
+
+export function smsThreadIdFromPhone(rawPhone: string): string {
+  const key = normalizePhone(rawPhone);
+  const digits = key || String(rawPhone || '').replace(/\D/g, '');
+  return sanitizeDocId(`thr_${digits || 'unknown'}`, 'thr');
+}
+
+export interface IncomingTwilioSmsRecord {
+  sid: string;
+  direction: SmsDirection;
+  from: string;
+  to: string;
+  body: string;
+  status: string;
+  errorMessage?: string;
+  timestamp: string;
+}
+
+export async function fetchSmsThreads(): Promise<SmsThread[]> {
+  const path = 'smsThreads';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(150)));
+    return snap.docs
+      .map((d) => {
+        const x = d.data();
+        return {
+          id: d.id,
+          phone: String(x.phone || ''),
+          contactName: String(x.contactName || ''),
+          matchedLeadId: String(x.matchedLeadId || ''),
+          lastBody: String(x.lastBody || ''),
+          lastDirection: (x.lastDirection === 'inbound' ? 'inbound' : 'outbound') as SmsDirection,
+          lastStatus: String(x.lastStatus || ''),
+          lastMessageAt: String(x.lastMessageAt || ''),
+          unreadCount: Math.max(0, Number(x.unreadCount || 0)),
+          optedOut: Boolean(x.optedOut),
+          messageCount: Math.max(0, Number(x.messageCount || 0)),
+          updatedBy: String(x.updatedBy || ''),
+          createdAt: toIso(x.createdAt),
+          updatedAt: toIso(x.updatedAt),
+        } satisfies SmsThread;
+      })
+      .sort((a, b) => (b.lastMessageAt || '').localeCompare(a.lastMessageAt || ''));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function fetchSmsThreadMessages(threadId: string): Promise<SmsThreadMessage[]> {
+  const path = `smsThreads/${threadId}/messages`;
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(250)));
+    return snap.docs
+      .map((d) => {
+        const x = d.data();
+        const direction: SmsDirection = x.direction === 'inbound' ? 'inbound' : 'outbound';
+        return {
+          id: d.id,
+          threadId: String(x.threadId || threadId),
+          direction,
+          from: String(x.from || ''),
+          to: String(x.to || ''),
+          body: String(x.body || ''),
+          status: normalizeThreadMessageStatus(String(x.status || ''), direction),
+          providerSid: String(x.providerSid || ''),
+          sentBy: String(x.sentBy || ''),
+          sentByName: String(x.sentByName || ''),
+          errorMessage: String(x.errorMessage || ''),
+          timestamp: String(x.timestamp || ''),
+          createdAt: toIso(x.createdAt),
+        } satisfies SmsThreadMessage;
+      })
+      .sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function markSmsThreadRead(user: UserProfile, threadId: string): Promise<void> {
+  const path = `smsThreads/${threadId}`;
+  try {
+    await updateDoc(doc(db, 'smsThreads', threadId), {
+      unreadCount: 0,
+      updatedBy: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function recordOutboundSmsToThread(
+  user: UserProfile,
+  input: {
+    sid: string;
+    from: string;
+    to: string;
+    body: string;
+    status: string;
+    errorMessage?: string;
+    timestamp: string;
+    contactName?: string;
+    matchedLeadId?: string;
+  }
+): Promise<{ thread: SmsThread; message: SmsThreadMessage }> {
+  const threadId = smsThreadIdFromPhone(input.to);
+  const messageId = sanitizeDocId(input.sid || makeId('sms'), 'sms');
+  const threadPath = `smsThreads/${threadId}`;
+  const msgPath = `smsThreads/${threadId}/messages/${messageId}`;
+  const safeFrom = clampStr(input.from, 40) || 'unknown';
+  const safeTo = clampStr(input.to, 40) || 'unknown';
+  const safeBody = clampStr(input.body, 1600);
+  const safeStatus = normalizeThreadMessageStatus(input.status, 'outbound');
+  const safeErr = clampStr(input.errorMessage || '', 300);
+  const safeTs = clampStr(input.timestamp || new Date().toISOString(), 64);
+
+  try {
+    const threadRef = doc(db, 'smsThreads', threadId);
+    const existingSnap = await getDoc(threadRef);
+    const batch = writeBatch(db);
+
+    batch.set(doc(db, msgPath), {
+      threadId,
+      direction: 'outbound',
+      from: safeFrom,
+      to: safeTo,
+      body: safeBody,
+      status: safeStatus,
+      providerSid: clampStr(input.sid, 128),
+      sentBy: user.uid,
+      sentByName: clampStr(user.name || user.email || 'Team member', 120),
+      errorMessage: safeErr,
+      timestamp: safeTs,
+      createdAt: serverTimestamp(),
+    });
+
+    if (existingSnap.exists()) {
+      const ex = existingSnap.data();
+      const nextCount = Math.min(100000, Math.max(0, Number(ex.messageCount || 0)) + 1);
+      const nextName = clampStr(input.contactName || ex.contactName || '', 160);
+      const nextLeadId = clampStr(input.matchedLeadId || ex.matchedLeadId || '', 128);
+      batch.update(threadRef, {
+        contactName: nextName,
+        matchedLeadId: nextLeadId,
+        lastBody: safeBody.slice(0, 1200),
+        lastDirection: 'outbound',
+        lastStatus: safeStatus,
+        lastMessageAt: safeTs,
+        unreadCount: 0,
+        optedOut: Boolean(ex.optedOut),
+        messageCount: nextCount,
+        updatedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      return {
+        thread: {
+          id: threadId,
+          phone: String(ex.phone || safeTo),
+          contactName: nextName,
+          matchedLeadId: nextLeadId,
+          lastBody: safeBody.slice(0, 1200),
+          lastDirection: 'outbound',
+          lastStatus: safeStatus,
+          lastMessageAt: safeTs,
+          unreadCount: 0,
+          optedOut: Boolean(ex.optedOut),
+          messageCount: nextCount,
+          updatedBy: user.uid,
+          updatedAt: safeTs,
+        },
+        message: {
+          id: messageId,
+          threadId,
+          direction: 'outbound',
+          from: safeFrom,
+          to: safeTo,
+          body: safeBody,
+          status: safeStatus,
+          providerSid: clampStr(input.sid, 128),
+          sentBy: user.uid,
+          sentByName: clampStr(user.name || user.email || 'Team member', 120),
+          errorMessage: safeErr,
+          timestamp: safeTs,
+          createdAt: safeTs,
+        },
+      };
+    }
+
+    const contactName = clampStr(input.contactName || '', 160);
+    const matchedLeadId = clampStr(input.matchedLeadId || '', 128);
+    batch.set(threadRef, {
+      phone: safeTo,
+      contactName,
+      matchedLeadId,
+      lastBody: safeBody.slice(0, 1200),
+      lastDirection: 'outbound',
+      lastStatus: safeStatus,
+      lastMessageAt: safeTs,
+      unreadCount: 0,
+      optedOut: false,
+      messageCount: 1,
+      updatedBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    return {
+      thread: {
+        id: threadId,
+        phone: safeTo,
+        contactName,
+        matchedLeadId,
+        lastBody: safeBody.slice(0, 1200),
+        lastDirection: 'outbound',
+        lastStatus: safeStatus,
+        lastMessageAt: safeTs,
+        unreadCount: 0,
+        optedOut: false,
+        messageCount: 1,
+        updatedBy: user.uid,
+        createdAt: safeTs,
+        updatedAt: safeTs,
+      },
+      message: {
+        id: messageId,
+        threadId,
+        direction: 'outbound',
+        from: safeFrom,
+        to: safeTo,
+        body: safeBody,
+        status: safeStatus,
+        providerSid: clampStr(input.sid, 128),
+        sentBy: user.uid,
+        sentByName: clampStr(user.name || user.email || 'Team member', 120),
+        errorMessage: safeErr,
+        timestamp: safeTs,
+        createdAt: safeTs,
+      },
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, threadPath);
+  }
+}
+
+export async function syncSmsMessagesToFirestore(
+  user: UserProfile,
+  twilioMessages: IncomingTwilioSmsRecord[],
+  leads: Array<{ id: string; name: string; phone: string }>,
+  existingThreads: SmsThread[] = []
+): Promise<{ threads: SmsThread[]; newMessages: number; updatedStatuses: number }> {
+  if (twilioMessages.length === 0) {
+    return { threads: existingThreads, newMessages: 0, updatedStatuses: 0 };
+  }
+
+  const leadByPhone = new Map<string, { id: string; name: string }>();
+  for (const lead of leads) {
+    const key = normalizePhone(lead.phone);
+    if (key.length >= 7 && !leadByPhone.has(key)) {
+      leadByPhone.set(key, { id: lead.id, name: lead.name });
+    }
+  }
+
+  const existingById = new Map<string, SmsThread>();
+  for (const t of existingThreads) {
+    existingById.set(t.id, t);
+  }
+
+  // Group normalized Twilio messages by external counterpart phone thread
+  const grouped = new Map<
+    string,
+    { phone: string; items: IncomingTwilioSmsRecord[] }
+  >();
+  for (const m of twilioMessages) {
+    const counterpart = m.direction === 'inbound' ? m.from : m.to;
+    if (!counterpart || counterpart.length < 3) continue;
+    const threadId = smsThreadIdFromPhone(counterpart);
+    const group = grouped.get(threadId) || { phone: counterpart, items: [] };
+    group.items.push(m);
+    grouped.set(threadId, group);
+  }
+
+  let newMessages = 0;
+  let updatedStatuses = 0;
+  const path = 'smsThreads';
+
+  try {
+    for (const [threadId, group] of grouped.entries()) {
+      const sorted = [...group.items].sort((a, b) =>
+        (a.timestamp || '').localeCompare(b.timestamp || '')
+      );
+      const existingMsgs = await fetchSmsThreadMessages(threadId);
+      const existingMsgMap = new Map<string, SmsThreadMessage>();
+      for (const em of existingMsgs) {
+        existingMsgMap.set(em.id, em);
+      }
+
+      let newlyAddedInbound = 0;
+      const pendingOps: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+
+      for (const m of sorted) {
+        const msgId = sanitizeDocId(m.sid, 'sms');
+        const nextStatus = normalizeThreadMessageStatus(m.status, m.direction);
+        const nextErr = clampStr(m.errorMessage || '', 300);
+        const prev = existingMsgMap.get(msgId);
+
+        if (!prev) {
+          newMessages += 1;
+          if (m.direction === 'inbound') newlyAddedInbound += 1;
+          pendingOps.push((batch) => {
+            batch.set(doc(db, 'smsThreads', threadId, 'messages', msgId), {
+              threadId,
+              direction: m.direction,
+              from: clampStr(m.from, 40) || 'unknown',
+              to: clampStr(m.to, 40) || 'unknown',
+              body: clampStr(m.body, 1600),
+              status: nextStatus,
+              providerSid: clampStr(m.sid, 128),
+              sentBy: m.direction === 'inbound' ? '' : user.uid,
+              sentByName: m.direction === 'inbound' ? '' : clampStr(user.name || 'Twilio', 120),
+              errorMessage: nextErr,
+              timestamp: clampStr(m.timestamp || new Date().toISOString(), 64),
+              createdAt: serverTimestamp(),
+            });
+          });
+        } else if (prev.status !== nextStatus || prev.errorMessage !== nextErr) {
+          updatedStatuses += 1;
+          pendingOps.push((batch) => {
+            // Respect Firestore rule: message updates may ONLY modify status and errorMessage
+            batch.update(doc(db, 'smsThreads', threadId, 'messages', msgId), {
+              status: nextStatus,
+              errorMessage: nextErr,
+            });
+          });
+        }
+      }
+
+      // Compute chronological opt-out status across both stored and incoming messages
+      const mergedById = new Map<string, { direction: SmsDirection; body: string; status: string; timestamp: string }>();
+      for (const em of existingMsgs) {
+        mergedById.set(em.id, {
+          direction: em.direction,
+          body: em.body,
+          status: em.status,
+          timestamp: em.timestamp,
+        });
+      }
+      for (const m of sorted) {
+        mergedById.set(sanitizeDocId(m.sid, 'sms'), {
+          direction: m.direction,
+          body: m.body,
+          status: normalizeThreadMessageStatus(m.status, m.direction),
+          timestamp: m.timestamp,
+        });
+      }
+      const timeline = Array.from(mergedById.values()).sort((a, b) =>
+        (a.timestamp || '').localeCompare(b.timestamp || '')
+      );
+      let optedOut = existingById.get(threadId)?.optedOut ?? false;
+      for (const entry of timeline) {
+        if (entry.direction === 'inbound') {
+          const text = entry.body.trim();
+          if (OPT_OUT_KEYWORD_RE.test(text)) optedOut = true;
+          else if (OPT_IN_KEYWORD_RE.test(text)) optedOut = false;
+        }
+      }
+
+      const latest = timeline[timeline.length - 1];
+      const existingThread = existingById.get(threadId);
+      const leadMatch = leadByPhone.get(normalizePhone(group.phone));
+      const contactName = clampStr(
+        leadMatch?.name || existingThread?.contactName || '',
+        160
+      );
+      const matchedLeadId = clampStr(
+        leadMatch?.id || existingThread?.matchedLeadId || '',
+        128
+      );
+      const nextUnread = existingThread
+        ? Math.min(10000, existingThread.unreadCount + newlyAddedInbound)
+        : Math.min(10000, newlyAddedInbound);
+      const nextMessageCount = Math.min(100000, timeline.length);
+
+      const threadChanged =
+        !existingThread ||
+        newlyAddedInbound > 0 ||
+        pendingOps.length > 0 ||
+        existingThread.contactName !== contactName ||
+        existingThread.matchedLeadId !== matchedLeadId ||
+        existingThread.optedOut !== optedOut ||
+        existingThread.messageCount !== nextMessageCount ||
+        existingThread.lastMessageAt !== (latest?.timestamp || '') ||
+        existingThread.lastStatus !== (latest?.status || '');
+
+      if (threadChanged && latest) {
+        pendingOps.push((batch) => {
+          const threadRef = doc(db, 'smsThreads', threadId);
+          if (existingThread) {
+            batch.update(threadRef, {
+              contactName,
+              matchedLeadId,
+              lastBody: clampStr(latest.body, 1200),
+              lastDirection: latest.direction,
+              lastStatus: clampStr(latest.status, 40),
+              lastMessageAt: clampStr(latest.timestamp, 64),
+              unreadCount: nextUnread,
+              optedOut,
+              messageCount: nextMessageCount,
+              updatedBy: user.uid,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(threadRef, {
+              phone: clampStr(group.phone, 40),
+              contactName,
+              matchedLeadId,
+              lastBody: clampStr(latest.body, 1200),
+              lastDirection: latest.direction,
+              lastStatus: clampStr(latest.status, 40),
+              lastMessageAt: clampStr(latest.timestamp, 64),
+              unreadCount: nextUnread,
+              optedOut,
+              messageCount: nextMessageCount,
+              updatedBy: user.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        });
+      }
+
+      for (let i = 0; i < pendingOps.length; i += 200) {
+        const batch = writeBatch(db);
+        for (const op of pendingOps.slice(i, i + 200)) {
+          op(batch);
+        }
+        await batch.commit();
+      }
+    }
+
+    const refreshed = await fetchSmsThreads();
+    return { threads: refreshed, newMessages, updatedStatuses };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}

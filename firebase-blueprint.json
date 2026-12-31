@@ -655,6 +655,74 @@
         "actorName",
         "createdAt"
       ]
+    },
+    "SmsThread": {
+      "title": "SmsThread",
+      "description": "Two-way SMS conversation thread keyed by normalized phone number, synced with Twilio Messages API and live inbound webhooks.",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "contactName": { "type": "string", "maxLength": 160 },
+        "matchedLeadId": { "type": "string", "maxLength": 128 },
+        "lastBody": { "type": "string", "maxLength": 1200 },
+        "lastDirection": { "type": "string", "enum": ["inbound", "outbound"] },
+        "lastStatus": { "type": "string", "maxLength": 40 },
+        "lastMessageAt": { "type": "string", "maxLength": 64 },
+        "unreadCount": { "type": "integer" },
+        "optedOut": { "type": "boolean" },
+        "messageCount": { "type": "integer" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "phone",
+        "contactName",
+        "matchedLeadId",
+        "lastBody",
+        "lastDirection",
+        "lastStatus",
+        "lastMessageAt",
+        "unreadCount",
+        "optedOut",
+        "messageCount",
+        "updatedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SmsThreadMessage": {
+      "title": "SmsThreadMessage",
+      "description": "Individual inbound or outbound SMS message belonging to a two-way conversation thread.",
+      "type": "object",
+      "properties": {
+        "threadId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "direction": { "type": "string", "enum": ["inbound", "outbound"] },
+        "from": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "to": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "body": { "type": "string", "maxLength": 1600 },
+        "status": { "type": "string", "enum": ["received", "queued", "sending", "sent", "delivered", "undelivered", "failed", "read", "accepted", "scheduled", "canceled"] },
+        "providerSid": { "type": "string", "maxLength": 128 },
+        "sentBy": { "type": "string", "maxLength": 128 },
+        "sentByName": { "type": "string", "maxLength": 120 },
+        "errorMessage": { "type": "string", "maxLength": 300 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "threadId",
+        "direction",
+        "from",
+        "to",
+        "body",
+        "status",
+        "providerSid",
+        "sentBy",
+        "sentByName",
+        "errorMessage",
+        "timestamp",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -733,6 +801,14 @@
     "/integrationSyncLogs/{logId}": {
       "schema": { "$ref": "#/entities/IntegrationSyncLog" },
       "description": "Immutable CRM and canvassing API sync activity log (Manager/Admin read and append)."
+    },
+    "/smsThreads/{threadId}": {
+      "schema": { "$ref": "#/entities/SmsThread" },
+      "description": "Persistent two-way SMS conversation threads shared among active workspace members."
+    },
+    "/smsThreads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/SmsThreadMessage" },
+      "description": "Individual inbound and outbound SMS messages deduplicated by Twilio MessageSid."
     }
   }
 }

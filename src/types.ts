@@ -566,6 +566,53 @@ export interface SmsTemplate {
   updatedAt?: string;
 }
 
+export type SmsDirection = 'inbound' | 'outbound';
+export type SmsThreadMessageStatus =
+  | 'received'
+  | 'queued'
+  | 'sending'
+  | 'sent'
+  | 'delivered'
+  | 'undelivered'
+  | 'failed'
+  | 'read'
+  | 'accepted'
+  | 'scheduled'
+  | 'canceled';
+
+export interface SmsThread {
+  id: string;
+  phone: string;
+  contactName: string;
+  matchedLeadId: string;
+  lastBody: string;
+  lastDirection: SmsDirection;
+  lastStatus: string;
+  lastMessageAt: string;
+  unreadCount: number;
+  optedOut: boolean;
+  messageCount: number;
+  updatedBy: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface SmsThreadMessage {
+  id: string;
+  threadId: string;
+  direction: SmsDirection;
+  from: string;
+  to: string;
+  body: string;
+  status: SmsThreadMessageStatus;
+  providerSid: string;
+  sentBy: string;
+  sentByName: string;
+  errorMessage: string;
+  timestamp: string;
+  createdAt?: string;
+}
+
 export const SMS_AUDIENCE_LABELS: Record<SmsAudienceFilter, string> = {
   all: 'All eligible contacts',
   pending: 'Pending (not yet called)',

@@ -34,6 +34,8 @@ export interface TwilioStatusResponse {
   defaultCallerId: string;
   voiceWebhookUrl: string;
   statusCallbackUrl?: string;
+  smsInboundWebhookUrl?: string;
+  smsStatusCallbackUrl?: string;
   domainVerificationUrl?: string;
   domainVerificationFile?: string;
   domainVerified?: boolean;

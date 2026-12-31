@@ -24,6 +24,8 @@ interface LiveDockProps {
   seconds: number;
   muted: boolean;
   held: boolean;
+  voiceMode?: 'twilio_live' | 'browser_softphone';
+  callTransport?: 'webrtc' | 'phone_bridge';
   onToggleMute: () => void;
   onToggleHold: () => void;
   onSimulateAnswer: () => void;
@@ -50,6 +52,8 @@ export function LiveDock({
   seconds,
   muted,
   held,
+  voiceMode = 'browser_softphone',
+  callTransport = 'webrtc',
   onToggleMute,
   onToggleHold,
   onSimulateAnswer,
@@ -64,7 +68,9 @@ export function LiveDock({
   const meta =
     phase === 'live' && held
       ? { label: 'On hold · Timer paused', color: 'text-amber-500' }
-      : PHASE_COPY[phase];
+      : phase === 'ringing' && voiceMode === 'twilio_live' && callTransport === 'phone_bridge'
+        ? { label: 'Ringing your callback phone…', color: 'text-amber-500' }
+        : PHASE_COPY[phase];
 
   const handleDigit = (d: string) => {
     setDtmfTrail((prev) => (prev + d).slice(-16));
@@ -167,16 +173,17 @@ export function LiveDock({
 
           {active && (
             <div className="flex flex-wrap items-center justify-end gap-2">
-              {phase === 'ringing' && (
-                <button
-                  type="button"
-                  onClick={onSimulateAnswer}
-                  className="btn-primary text-xs !py-2"
-                >
-                  <PhoneCall size={15} />
-                  Prospect answered
-                </button>
-              )}
+              {phase === 'ringing' &&
+                (voiceMode !== 'twilio_live' || callTransport === 'phone_bridge') && (
+                  <button
+                    type="button"
+                    onClick={onSimulateAnswer}
+                    className="btn-primary text-xs !py-2"
+                  >
+                    <PhoneCall size={15} />
+                    {callTransport === 'phone_bridge' ? 'Connected on phone' : 'Prospect answered'}
+                  </button>
+                )}
 
               {phase === 'live' && (
                 <button

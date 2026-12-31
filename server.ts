@@ -127,18 +127,21 @@ function xmlEscape(value: string): string {
 }
 
 function getRequestBaseUrl(req: express.Request): string {
-  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
     .split(',')[0]
-    .trim();
+    .trim()
+    .toLowerCase();
   const host = String(req.headers['x-forwarded-host'] || req.get('host') || '')
     .split(',')[0]
-    .trim();
+    .trim()
+    .replace(/:443$/, '');
   if (host && !/^(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/i.test(host)) {
+    const proto = rawProto === 'http' ? 'https' : rawProto || 'https';
     return `${proto}://${host}`;
   }
   const configured = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
   if (configured) return configured;
-  return host ? `${proto}://${host}` : '';
+  return host ? `${rawProto || 'http'}://${host}` : '';
 }
 
 async function startServer() {
@@ -652,6 +655,10 @@ async function startServer() {
     }
   });
 
+  const TWILIO_ACCOUNT_SID_RE = /^AC[a-f0-9]{32}$/i;
+  const TWILIO_API_KEY_RE = /^SK[a-f0-9]{32}$/i;
+  const TWILIO_TWIML_APP_SID_RE = /^AP[a-f0-9]{32}$/i;
+
   // Authenticated Twilio Voice AccessToken (HS256 JWT matching Twilio's AccessToken spec)
   app.get('/api/twilio/token', requireActiveAuth, (req: RbacRequest, res) => {
     const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
@@ -664,6 +671,34 @@ async function startServer() {
         configured: false,
         mode: 'browser_softphone',
         detail: 'Live Twilio Voice credentials are not configured. Using built-in browser softphone.',
+      });
+      return;
+    }
+
+    if (!TWILIO_ACCOUNT_SID_RE.test(accountSid)) {
+      res.status(503).json({
+        configured: false,
+        mode: 'browser_softphone',
+        detail: 'TWILIO_ACCOUNT_SID is invalid — it must be a 34-character SID starting with AC.',
+      });
+      return;
+    }
+
+    if (!TWILIO_API_KEY_RE.test(apiKey)) {
+      res.status(503).json({
+        configured: false,
+        mode: 'browser_softphone',
+        detail:
+          'TWILIO_API_KEY must be a Twilio REST API Key SID starting with SK (not your Account SID AC...). Create an API Key in Twilio Console -> Account -> API keys & tokens.',
+      });
+      return;
+    }
+
+    if (!TWILIO_TWIML_APP_SID_RE.test(twimlAppSid)) {
+      res.status(503).json({
+        configured: false,
+        mode: 'browser_softphone',
+        detail: 'TWILIO_TWIML_APP_SID is invalid — it must be a 34-character TwiML App SID starting with AP.',
       });
       return;
     }
@@ -691,7 +726,6 @@ async function startServer() {
         grants: {
           identity: rawIdentity,
           voice: {
-            incoming: { allow: false },
             outgoing: { application_sid: twimlAppSid },
           },
         },
@@ -853,10 +887,12 @@ async function startServer() {
     const twimlAppSid = (process.env.TWILIO_TWIML_APP_SID || '').trim();
     const envCallerId = normalizeE164((process.env.TWILIO_CALLER_ID || '').trim());
     const expectedVoiceUrl = `${getRequestBaseUrl(req)}/api/twilio/voice`;
+    const expectedSmsUrl = `${getRequestBaseUrl(req)}/api/twilio/sms/inbound`;
 
     const result: {
       ok: boolean;
       expectedVoiceUrl: string;
+      expectedSmsUrl: string;
       account: { ok: boolean; status?: string; type?: string; message: string };
       apiKey: { ok: boolean; message: string };
       twimlApp: {
@@ -864,6 +900,7 @@ async function startServer() {
         friendlyName?: string;
         voiceUrl?: string;
         voiceMethod?: string;
+        statusCallbackUrl?: string;
         matchesCurrentHost: boolean;
         message: string;
       };
@@ -873,9 +910,48 @@ async function startServer() {
         verifiedCount: number;
         message: string;
       };
+      smsWebhook: {
+        ok: boolean;
+        number: string;
+        smsUrl?: string;
+        smsMethod?: string;
+        smsFallbackUrl?: string;
+        smsFallbackMethod?: string;
+        matchesCurrentHost: boolean;
+        message: string;
+        numbers?: Array<{
+          sid: string;
+          number: string;
+          smsUrl: string;
+          smsMethod: string;
+          smsFallbackUrl: string;
+          smsFallbackMethod: string;
+          messagingServiceSid: string;
+          messagingServiceOverride: boolean;
+          ok: boolean;
+          issue: string;
+        }>;
+      };
+      recentAlerts: Array<{
+        errorCode: string;
+        logLevel: string;
+        alertText: string;
+        requestUrl: string;
+        dateGenerated: string;
+      }>;
+      recentCalls: Array<{
+        sid: string;
+        to: string;
+        from: string;
+        status: string;
+        direction: string;
+        duration: string;
+        startTime: string;
+      }>;
     } = {
       ok: false,
       expectedVoiceUrl,
+      expectedSmsUrl,
       account: { ok: false, message: 'TWILIO_ACCOUNT_SID or TWILIO_AUTH_TOKEN is missing.' },
       apiKey: { ok: false, message: 'TWILIO_API_KEY or TWILIO_API_SECRET is missing.' },
       twimlApp: {
@@ -889,9 +965,26 @@ async function startServer() {
         verifiedCount: 0,
         message: 'TWILIO_CALLER_ID is missing or invalid.',
       },
+      smsWebhook: {
+        ok: false,
+        number: envCallerId,
+        matchesCurrentHost: false,
+        message: 'SMS inbound webhook has not been checked yet.',
+      },
+      recentAlerts: [],
+      recentCalls: [],
     };
 
     if (!accountSid || !authToken) {
+      res.json(result);
+      return;
+    }
+
+    if (!TWILIO_ACCOUNT_SID_RE.test(accountSid)) {
+      result.account = {
+        ok: false,
+        message: 'TWILIO_ACCOUNT_SID format is invalid (must start with AC followed by 32 hex chars).',
+      };
       res.json(result);
       return;
     }
@@ -930,89 +1023,122 @@ async function startServer() {
     }
 
     if (apiKey && apiSecret) {
-      try {
-        const keyHeader = `Basic ${Buffer.from(`${apiKey}:${apiSecret}`).toString('base64')}`;
-        const keyRes = await fetch(`${base}.json`, {
-          headers: { Authorization: keyHeader },
-          signal: AbortSignal.timeout(8000),
-        });
-        const keyBody = (await keyRes.json().catch(() => ({}))) as { message?: string };
-        result.apiKey = keyRes.ok
-          ? { ok: true, message: 'API Key & Secret authenticated cleanly.' }
-          : {
-              ok: false,
-              message: keyBody.message || `API Key auth failed (HTTP ${keyRes.status}).`,
-            };
-      } catch {
-        result.apiKey = { ok: false, message: 'Could not verify Twilio API Key.' };
+      if (!TWILIO_API_KEY_RE.test(apiKey)) {
+        result.apiKey = {
+          ok: false,
+          message:
+            'TWILIO_API_KEY must start with SK (a REST API Key SID), not AC. Generate one in Twilio Console -> Account -> API keys & tokens.',
+        };
+      } else {
+        try {
+          const keyHeader = `Basic ${Buffer.from(`${apiKey}:${apiSecret}`).toString('base64')}`;
+          const keyRes = await fetch(`${base}.json`, {
+            headers: { Authorization: keyHeader },
+            signal: AbortSignal.timeout(8000),
+          });
+          const keyBody = (await keyRes.json().catch(() => ({}))) as { message?: string };
+          result.apiKey = keyRes.ok
+            ? { ok: true, message: 'API Key (SK...) & Secret authenticated cleanly against this account.' }
+            : {
+                ok: false,
+                message: keyBody.message || `API Key auth failed (HTTP ${keyRes.status}). Confirm TWILIO_API_KEY and TWILIO_API_SECRET belong to this account.`,
+              };
+        } catch {
+          result.apiKey = { ok: false, message: 'Could not verify Twilio API Key.' };
+        }
       }
     }
 
     if (twimlAppSid) {
-      try {
-        const appRes = await fetch(
-          `${base}/Applications/${encodeURIComponent(twimlAppSid)}.json`,
-          {
-            headers: { Authorization: basicHeader },
-            signal: AbortSignal.timeout(8000),
-          }
-        );
-        const appBody = (await appRes.json().catch(() => ({}))) as {
-          friendly_name?: string;
-          voice_url?: string;
-          voice_method?: string;
-          status_callback?: string;
-          status_callback_method?: string;
-          message?: string;
-        };
-        if (appRes.ok) {
-          const voiceUrl = String(appBody.voice_url || '').trim();
-          const voiceMethod = String(appBody.voice_method || 'POST').toUpperCase();
-          const statusCb = String(appBody.status_callback || '').trim();
-          const hasPath = /\/api\/twilio\/voice\/?$/i.test(voiceUrl);
-          const isPrivatePreviewUrl = /https?:\/\/ais-(dev|pre)-/i.test(voiceUrl);
-          const statusCbWrong =
-            Boolean(statusCb) &&
-            (/\/api\/twilio\/voice\/?$/i.test(statusCb) || /https?:\/\/ais-(dev|pre)-/i.test(statusCb));
-          const matchesHost =
-            Boolean(voiceUrl) &&
-            voiceUrl.replace(/\/+$/, '').toLowerCase() ===
-              expectedVoiceUrl.replace(/\/+$/, '').toLowerCase();
-          result.twimlApp = {
-            ok: Boolean(voiceUrl) && hasPath && !isPrivatePreviewUrl && !statusCbWrong,
-            friendlyName: appBody.friendly_name,
-            voiceUrl,
-            voiceMethod,
-            matchesCurrentHost: matchesHost,
-            message: !voiceUrl
-              ? 'TwiML App Voice URL is empty. Set it to https://phonepro.ai.studio/api/twilio/voice.'
-              : isPrivatePreviewUrl
-                ? `TwiML App points to a private preview URL (${voiceUrl}) that redirects Twilio to login (302). Change it to https://phonepro.ai.studio/api/twilio/voice.`
-                : !hasPath
-                  ? `TwiML App Voice URL (${voiceUrl}) does not end with /api/twilio/voice.`
-                  : statusCbWrong
-                    ? `Status callback URL (${statusCb}) should be ${voiceUrl.replace(/\/+$/, '')}/status (not /api/twilio/voice).`
-                    : matchesHost
-                      ? `TwiML App points to this host (${voiceMethod}).`
-                      : `TwiML App points to ${voiceUrl} (${voiceMethod}) — verify this matches your active domain.`,
-          };
-        } else {
-          result.twimlApp = {
-            ok: false,
-            matchesCurrentHost: false,
-            message: appBody.message || `TwiML App lookup failed (HTTP ${appRes.status}).`,
-          };
-        }
-      } catch {
+      if (!TWILIO_TWIML_APP_SID_RE.test(twimlAppSid)) {
         result.twimlApp = {
           ok: false,
           matchesCurrentHost: false,
-          message: 'Could not verify TwiML App configuration.',
+          message: 'TWILIO_TWIML_APP_SID must start with AP followed by 32 hex chars.',
         };
+      } else {
+        try {
+          const appRes = await fetch(
+            `${base}/Applications/${encodeURIComponent(twimlAppSid)}.json`,
+            {
+              headers: { Authorization: basicHeader },
+              signal: AbortSignal.timeout(8000),
+            }
+          );
+          const appBody = (await appRes.json().catch(() => ({}))) as {
+            friendly_name?: string;
+            voice_url?: string;
+            voice_method?: string;
+            voice_fallback_url?: string;
+            status_callback?: string;
+            status_callback_method?: string;
+            message?: string;
+          };
+          if (appRes.ok) {
+            const voiceUrl = String(appBody.voice_url || '').trim();
+            const voiceMethod = String(appBody.voice_method || 'POST').toUpperCase();
+            const statusCb = String(appBody.status_callback || '').trim();
+            const hasPath = /\/api\/twilio\/voice\/?$/i.test(voiceUrl);
+            const isPrivatePreviewUrl = /https?:\/\/ais-(dev|pre)-/i.test(voiceUrl);
+            const statusCbWrong =
+              Boolean(statusCb) &&
+              (/\/api\/twilio\/voice\/?$/i.test(statusCb) || /https?:\/\/ais-(dev|pre)-/i.test(statusCb));
+            const matchesHost =
+              Boolean(voiceUrl) &&
+              voiceUrl.replace(/\/+$/, '').toLowerCase() ===
+                expectedVoiceUrl.replace(/\/+$/, '').toLowerCase();
+            result.twimlApp = {
+              ok: Boolean(voiceUrl) && hasPath && !isPrivatePreviewUrl && !statusCbWrong,
+              friendlyName: appBody.friendly_name,
+              voiceUrl,
+              voiceMethod,
+              statusCallbackUrl: statusCb,
+              matchesCurrentHost: matchesHost,
+              message: !voiceUrl
+                ? 'TwiML App Voice URL is empty. Click Auto-Fix TwiML App URLs to set https://phonepro.ai.studio/api/twilio/voice.'
+                : isPrivatePreviewUrl
+                  ? `TwiML App points to a private preview URL (${voiceUrl}) that redirects Twilio to login (302). Click Auto-Fix TwiML App URLs.`
+                  : !hasPath
+                    ? `TwiML App Voice URL (${voiceUrl}) does not end with /api/twilio/voice.`
+                    : statusCbWrong
+                      ? `Status callback URL (${statusCb}) should be ${voiceUrl.replace(/\/+$/, '')}/status (not /api/twilio/voice). Click Auto-Fix TwiML App URLs.`
+                      : matchesHost
+                        ? `TwiML App points to this host (${voiceMethod}).`
+                        : `TwiML App points to ${voiceUrl} (${voiceMethod}) — verify this matches your published domain.`,
+            };
+          } else {
+            result.twimlApp = {
+              ok: false,
+              matchesCurrentHost: false,
+              message: appBody.message || `TwiML App lookup failed (HTTP ${appRes.status}).`,
+            };
+          }
+        } catch {
+          result.twimlApp = {
+            ok: false,
+            matchesCurrentHost: false,
+            message: 'Could not verify TwiML App configuration.',
+          };
+        }
       }
     }
 
-    const callerCheck = await getVerifiedTwilioCallerIds(true);
+    const [callerCheck, incomingNumsRes, alertsRes, callsRes] = await Promise.all([
+      getVerifiedTwilioCallerIds(true),
+      fetch(`${base}/IncomingPhoneNumbers.json?PageSize=30`, {
+        headers: { Authorization: basicHeader },
+        signal: AbortSignal.timeout(6000),
+      }).catch(() => null),
+      fetch('https://monitor.twilio.com/v1/Alerts?PageSize=5', {
+        headers: { Authorization: basicHeader },
+        signal: AbortSignal.timeout(6000),
+      }).catch(() => null),
+      fetch(`${base}/Calls.json?PageSize=5`, {
+        headers: { Authorization: basicHeader },
+        signal: AbortSignal.timeout(6000),
+      }).catch(() => null),
+    ]);
+
     const verifiedSet = new Set(callerCheck.numbers.map((n) => n.number));
     const callerMatched = Boolean(envCallerId && verifiedSet.has(envCallerId));
     result.callerId = {
@@ -1027,6 +1153,203 @@ async function startServer() {
           ? `${envCallerId} is verified on your Twilio account.`
           : `${envCallerId} was not found among ${callerCheck.numbers.length} verified Twilio number(s).`,
     };
+
+    if (incomingNumsRes && incomingNumsRes.ok) {
+      const incJson = (await incomingNumsRes.json().catch(() => ({}))) as {
+        incoming_phone_numbers?: Array<{
+          sid?: string;
+          phone_number?: string;
+          sms_url?: string;
+          sms_method?: string;
+          sms_fallback_url?: string;
+          sms_fallback_method?: string;
+        }>;
+      };
+      const incList = incJson.incoming_phone_numbers || [];
+
+      if (incList.length === 0) {
+        result.smsWebhook = {
+          ok: false,
+          number: envCallerId,
+          matchesCurrentHost: false,
+          message: 'No incoming Twilio phone number was found on this account.',
+          numbers: [],
+        };
+      } else {
+        // Also check Messaging Services to detect if any number is overridden by a Messaging Service
+        const serviceByPhoneSid = new Map<string, { sid: string; name: string; useNumberWebhook: boolean }>();
+        try {
+          const svcRes = await fetch('https://messaging.twilio.com/v1/Services?PageSize=20', {
+            headers: { Authorization: basicHeader },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (svcRes.ok) {
+            const svcJson = (await svcRes.json().catch(() => ({}))) as {
+              services?: Array<{
+                sid?: string;
+                friendly_name?: string;
+                use_inbound_webhook_on_number?: boolean;
+              }>;
+            };
+            const services = (svcJson.services || []).slice(0, 10);
+            await Promise.all(
+              services.map(async (svc) => {
+                if (!svc.sid) return;
+                const pnRes = await fetch(
+                  `https://messaging.twilio.com/v1/Services/${encodeURIComponent(svc.sid)}/PhoneNumbers?PageSize=50`,
+                  {
+                    headers: { Authorization: basicHeader },
+                    signal: AbortSignal.timeout(5000),
+                  }
+                ).catch(() => null);
+                if (!pnRes || !pnRes.ok) return;
+                const pnJson = (await pnRes.json().catch(() => ({}))) as {
+                  phone_numbers?: Array<{ sid?: string }>;
+                };
+                for (const pn of pnJson.phone_numbers || []) {
+                  if (pn.sid) {
+                    serviceByPhoneSid.set(pn.sid, {
+                      sid: svc.sid,
+                      name: String(svc.friendly_name || svc.sid),
+                      useNumberWebhook: Boolean(svc.use_inbound_webhook_on_number),
+                    });
+                  }
+                }
+              })
+            );
+          }
+        } catch {
+          // Non-fatal: still report number-level SMS webhook checks
+        }
+
+        const checkedNumbers = incList.map((n) => {
+          const sid = String(n.sid || '');
+          const phoneNum = normalizeE164(n.phone_number || '') || String(n.phone_number || '');
+          const smsUrl = String(n.sms_url || '').trim();
+          const smsMethod = String(n.sms_method || 'POST').toUpperCase();
+          const smsFallbackUrl = String(n.sms_fallback_url || '').trim();
+          const smsFallbackMethod = String(n.sms_fallback_method || 'POST').toUpperCase();
+          const hasPath = /\/api\/twilio\/sms\/inbound\/?$/i.test(smsUrl);
+          const isPrivatePreviewUrl = /https?:\/\/ais-(dev|pre)-/i.test(smsUrl);
+          const fallbackWrong =
+            Boolean(smsFallbackUrl) &&
+            (/\/api\/twilio\/voice\/?$/i.test(smsFallbackUrl) ||
+              /https?:\/\/ais-(dev|pre)-/i.test(smsFallbackUrl) ||
+              smsFallbackMethod !== 'POST');
+          const svc = sid ? serviceByPhoneSid.get(sid) : undefined;
+          const messagingServiceOverride = Boolean(svc && !svc.useNumberWebhook);
+
+          const issues: string[] = [];
+          if (!smsUrl) {
+            issues.push('Primary SMS Webhook URL is empty');
+          } else if (isPrivatePreviewUrl) {
+            issues.push('Primary SMS URL points to a private ais-dev/ais-pre preview URL (not reachable by Twilio)');
+          } else if (!hasPath) {
+            issues.push(`Primary SMS URL (${smsUrl}) does not end with /api/twilio/sms/inbound`);
+          } else if (smsMethod !== 'POST') {
+            issues.push(`Primary SMS method is ${smsMethod} (must be POST)`);
+          }
+          if (fallbackWrong) {
+            issues.push(
+              `Backup/Fallback URL (${smsFallbackUrl}, ${smsFallbackMethod}) should be blank`
+            );
+          }
+          if (messagingServiceOverride && svc) {
+            issues.push(
+              `Bound to Messaging Service "${svc.name}" which overrides this number's webhook (enable "Defer to sender's webhook" or remove from service in Twilio Console)`
+            );
+          }
+
+          return {
+            sid,
+            number: phoneNum,
+            smsUrl,
+            smsMethod,
+            smsFallbackUrl,
+            smsFallbackMethod,
+            messagingServiceSid: svc?.sid || '',
+            messagingServiceOverride,
+            ok: issues.length === 0,
+            issue: issues.join('; '),
+          };
+        });
+
+        const failing = checkedNumbers.find((c) => !c.ok);
+        const primary =
+          failing ||
+          (envCallerId && checkedNumbers.find((c) => c.number === envCallerId)) ||
+          checkedNumbers[0];
+        const matchesHost =
+          Boolean(primary.smsUrl) &&
+          primary.smsUrl.replace(/\/+$/, '').toLowerCase() ===
+            expectedSmsUrl.replace(/\/+$/, '').toLowerCase();
+
+        result.smsWebhook = {
+          ok: checkedNumbers.every((c) => c.ok),
+          number: primary.number,
+          smsUrl: primary.smsUrl,
+          smsMethod: primary.smsMethod,
+          smsFallbackUrl: primary.smsFallbackUrl,
+          smsFallbackMethod: primary.smsFallbackMethod,
+          matchesCurrentHost: matchesHost,
+          numbers: checkedNumbers,
+          message: failing
+            ? `${failing.number}: ${failing.issue}. Click Auto-Fix Number SMS Webhooks.`
+            : checkedNumbers.length === 1
+              ? `${primary.number} inbound SMS webhook points to ${primary.smsUrl} (POST) with no bad fallback.`
+              : `All ${checkedNumbers.length} Twilio numbers have valid inbound SMS webhooks (POST).`,
+        };
+      }
+    } else {
+      result.smsWebhook = {
+        ok: false,
+        number: envCallerId || callerCheck.defaultCallerId,
+        matchesCurrentHost: false,
+        message: 'Could not read Twilio Incoming Phone Numbers to check the SMS webhook URL.',
+      };
+    }
+
+    if (alertsRes && alertsRes.ok) {
+      const alertsJson = (await alertsRes.json().catch(() => ({}))) as {
+        alerts?: Array<{
+          error_code?: string;
+          log_level?: string;
+          alert_text?: string;
+          request_url?: string;
+          date_generated?: string;
+        }>;
+      };
+      result.recentAlerts = (alertsJson.alerts || []).slice(0, 5).map((a) => ({
+        errorCode: String(a.error_code || ''),
+        logLevel: String(a.log_level || 'error'),
+        alertText: String(a.alert_text || '').replace(/token=[^&\s]+/gi, 'token=[redacted]').slice(0, 260),
+        requestUrl: String(a.request_url || '').split('?')[0].slice(0, 180),
+        dateGenerated: String(a.date_generated || ''),
+      }));
+    }
+
+    if (callsRes && callsRes.ok) {
+      const callsJson = (await callsRes.json().catch(() => ({}))) as {
+        calls?: Array<{
+          sid?: string;
+          to?: string;
+          from?: string;
+          status?: string;
+          direction?: string;
+          duration?: string;
+          start_time?: string;
+        }>;
+      };
+      result.recentCalls = (callsJson.calls || []).slice(0, 5).map((c) => ({
+        sid: String(c.sid || ''),
+        to: String(c.to || ''),
+        from: String(c.from || ''),
+        status: String(c.status || ''),
+        direction: String(c.direction || ''),
+        duration: String(c.duration || '0'),
+        startTime: String(c.start_time || ''),
+      }));
+    }
 
     result.ok =
       result.account.ok && result.apiKey.ok && result.twimlApp.ok && result.callerId.ok;
@@ -1096,6 +1419,324 @@ async function startServer() {
     } catch (err) {
       res.status(502).json({
         detail: err instanceof Error ? err.message : 'Unable to reach Twilio API.',
+      });
+    }
+  });
+
+  // One-click admin sync to fix inbound SMS webhook & clear bad fallback URL on Twilio incoming phone number(s)
+  app.post('/api/twilio/sync-number-webhooks', requireRole('admin'), async (req, res) => {
+    const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+
+    if (!accountSid || !authToken || !TWILIO_ACCOUNT_SID_RE.test(accountSid)) {
+      res.status(503).json({
+        detail: 'TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN must be configured.',
+      });
+      return;
+    }
+
+    const reqBase = getRequestBaseUrl(req);
+    const safePublicBase =
+      reqBase && !/https?:\/\/ais-(dev|pre)-/i.test(reqBase) && !/localhost|127\.0\.0\.1/i.test(reqBase)
+        ? reqBase
+        : 'https://phonepro.ai.studio';
+    const smsUrl = `${safePublicBase}/api/twilio/sms/inbound`;
+    const requestedSid = String((req.body as { phoneNumberSid?: string })?.phoneNumberSid || '').trim();
+    if (requestedSid && !/^PN[a-fA-F0-9]{32}$/.test(requestedSid)) {
+      res.status(400).json({ detail: 'Invalid Twilio Phone Number SID format (expected PN...).' });
+      return;
+    }
+
+    const basicHeader = `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}`;
+    const base = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}`;
+
+    try {
+      let targetSids: Array<{ sid: string; number: string }> = [];
+      if (requestedSid) {
+        targetSids = [{ sid: requestedSid, number: requestedSid }];
+      } else {
+        const listRes = await fetch(`${base}/IncomingPhoneNumbers.json?PageSize=30`, {
+          headers: { Authorization: basicHeader },
+          signal: AbortSignal.timeout(8000),
+        });
+        const listJson = (await listRes.json().catch(() => ({}))) as {
+          message?: string;
+          incoming_phone_numbers?: Array<{ sid?: string; phone_number?: string }>;
+        };
+        if (!listRes.ok) {
+          res.status(502).json({
+            detail: listJson.message || `Unable to list Twilio phone numbers (HTTP ${listRes.status}).`,
+          });
+          return;
+        }
+        targetSids = (listJson.incoming_phone_numbers || [])
+          .filter((n) => typeof n.sid === 'string' && /^PN[a-fA-F0-9]{32}$/.test(n.sid))
+          .map((n) => ({
+            sid: String(n.sid),
+            number: normalizeE164(n.phone_number || '') || String(n.phone_number || n.sid),
+          }));
+      }
+
+      if (targetSids.length === 0) {
+        res.status(404).json({ detail: 'No incoming Twilio phone numbers found on this account.' });
+        return;
+      }
+
+      const form = new URLSearchParams({
+        SmsUrl: smsUrl,
+        SmsMethod: 'POST',
+        SmsFallbackUrl: '',
+        SmsFallbackMethod: 'POST',
+      });
+
+      const updated: Array<{ sid: string; number: string; smsUrl: string; smsMethod: string }> = [];
+      const failed: Array<{ sid: string; number: string; detail: string }> = [];
+
+      for (const target of targetSids) {
+        const updRes = await fetch(
+          `${base}/IncomingPhoneNumbers/${encodeURIComponent(target.sid)}.json`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: basicHeader,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: form.toString(),
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+        const updJson = (await updRes.json().catch(() => ({}))) as {
+          phone_number?: string;
+          sms_url?: string;
+          sms_method?: string;
+          message?: string;
+        };
+        if (updRes.ok) {
+          updated.push({
+            sid: target.sid,
+            number: normalizeE164(updJson.phone_number || '') || target.number,
+            smsUrl: String(updJson.sms_url || smsUrl),
+            smsMethod: String(updJson.sms_method || 'POST'),
+          });
+        } else {
+          failed.push({
+            sid: target.sid,
+            number: target.number,
+            detail: updJson.message || `HTTP ${updRes.status}`,
+          });
+        }
+      }
+
+      if (updated.length === 0) {
+        res.status(502).json({
+          detail: failed[0]?.detail || 'Failed to update Twilio phone number SMS webhooks.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: failed.length === 0,
+        smsUrl,
+        updated,
+        failed,
+      });
+    } catch (err) {
+      res.status(502).json({
+        detail: err instanceof Error ? err.message : 'Unable to reach Twilio API.',
+      });
+    }
+  });
+
+  // Helper to resolve a verified outbound caller ID on the Twilio account
+  const resolveVerifiedCallerId = async (requestedRaw?: string): Promise<string> => {
+    const envCallerId = normalizeE164((process.env.TWILIO_CALLER_ID || '').trim());
+    const requested = normalizeE164(requestedRaw || '');
+    if (requested && requested === envCallerId) return requested;
+    if (!requested && envCallerId) return envCallerId;
+    const verified = await getVerifiedTwilioCallerIds();
+    const verifiedSet = new Set(verified.numbers.map((n) => n.number));
+    if (requested && verifiedSet.has(requested)) return requested;
+    if (envCallerId && (verifiedSet.size === 0 || verifiedSet.has(envCallerId))) return envCallerId;
+    return verified.numbers[0]?.number || envCallerId || '';
+  };
+
+  // Admin-only direct Twilio REST outbound test call (verifies Twilio PSTN dialing independent of browser WebRTC)
+  app.post('/api/twilio/test-call', requireRole('admin'), async (req, res) => {
+    const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+    if (!accountSid || !authToken) {
+      res.status(503).json({ detail: 'Twilio Account SID and Auth Token are not configured.' });
+      return;
+    }
+
+    const safeTo = normalizeE164((req.body as { to?: string })?.to || '');
+    if (!safeTo || safeTo.replace(/\D/g, '').length < 10) {
+      res.status(400).json({ detail: 'Enter a valid 10+ digit destination phone number.' });
+      return;
+    }
+
+    const safeFrom = await resolveVerifiedCallerId((req.body as { from?: string })?.from);
+    if (!safeFrom) {
+      res.status(503).json({ detail: 'No verified outbound Twilio Caller ID is configured.' });
+      return;
+    }
+
+    const reqBase = getRequestBaseUrl(req);
+    const isPublicHost =
+      Boolean(reqBase) &&
+      !/https?:\/\/ais-(dev|pre)-/i.test(reqBase) &&
+      !/localhost|127\.0\.0\.1/i.test(reqBase);
+
+    const twiml =
+      '<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="alice">Hello from PhonePro. Your Twilio live outbound calling connection is verified and working properly.</Say></Response>';
+
+    const form = new URLSearchParams({
+      To: safeTo,
+      From: safeFrom,
+      Twiml: twiml,
+    });
+    if (isPublicHost) {
+      form.set('StatusCallback', `${reqBase}/api/twilio/voice/status`);
+      form.set('StatusCallbackMethod', 'POST');
+    }
+
+    try {
+      const basicHeader = `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}`;
+      const callRes = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Calls.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: basicHeader,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: form.toString(),
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      const data = (await callRes.json().catch(() => ({}))) as {
+        sid?: string;
+        status?: string;
+        code?: number;
+        message?: string;
+      };
+      if (!callRes.ok) {
+        res.status(502).json({
+          detail: data.message
+            ? `[${data.code || callRes.status}] ${data.message}`
+            : `Twilio rejected test call (HTTP ${callRes.status}).`,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        callSid: data.sid || '',
+        status: data.status || 'queued',
+        from: safeFrom,
+        to: safeTo,
+      });
+    } catch (err) {
+      res.status(502).json({
+        detail: err instanceof Error ? err.message : 'Unable to reach Twilio REST API.',
+      });
+    }
+  });
+
+  // Phone-Bridge outbound call (Twilio calls the agent's phone first, then bridges to the prospect)
+  app.post('/api/twilio/bridge-call', requireActiveAuth, async (req, res) => {
+    const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+    if (!accountSid || !authToken) {
+      res.status(503).json({ detail: 'Twilio Account SID and Auth Token are not configured.' });
+      return;
+    }
+
+    const body = (req.body || {}) as { to?: string; agentPhone?: string; from?: string };
+    const safeTo = normalizeE164(body.to || '');
+    const safeAgent = normalizeE164(body.agentPhone || '');
+    if (!safeTo || safeTo.replace(/\D/g, '').length < 10) {
+      res.status(400).json({ detail: 'Destination phone number must include at least 10 digits.' });
+      return;
+    }
+    if (!safeAgent || safeAgent.replace(/\D/g, '').length < 10) {
+      res.status(400).json({ detail: 'Enter your callback phone number (at least 10 digits) to bridge the call.' });
+      return;
+    }
+    if (safeTo === safeAgent) {
+      res.status(400).json({ detail: 'Your callback phone number cannot be the same as the destination number.' });
+      return;
+    }
+
+    const safeFrom = await resolveVerifiedCallerId(body.from);
+    if (!safeFrom) {
+      res.status(503).json({ detail: 'No verified outbound Twilio Caller ID is configured.' });
+      return;
+    }
+
+    const reqBase = getRequestBaseUrl(req);
+    const isPublicHost =
+      Boolean(reqBase) &&
+      !/https?:\/\/ais-(dev|pre)-/i.test(reqBase) &&
+      !/localhost|127\.0\.0\.1/i.test(reqBase);
+    const statusCallbackAttr = isPublicHost
+      ? ` statusCallback="${xmlEscape(`${reqBase}/api/twilio/voice/status`)}" statusCallbackEvent="initiated ringing answered completed" statusCallbackMethod="POST"`
+      : '';
+    const recordAttr =
+      String(process.env.TWILIO_RECORD_CALLS || '').toLowerCase() === 'false'
+        ? ''
+        : ' record="record-from-answer-dual"';
+
+    const twiml = `<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="alice">Connecting your PhonePro call now.</Say><Dial callerId="${xmlEscape(safeFrom)}" answerOnBridge="true"${recordAttr}><Number${statusCallbackAttr}>${xmlEscape(safeTo)}</Number></Dial></Response>`;
+
+    const form = new URLSearchParams({
+      To: safeAgent,
+      From: safeFrom,
+      Twiml: twiml,
+    });
+    if (isPublicHost) {
+      form.set('StatusCallback', `${reqBase}/api/twilio/voice/status`);
+      form.set('StatusCallbackMethod', 'POST');
+    }
+
+    try {
+      const basicHeader = `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}`;
+      const callRes = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Calls.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: basicHeader,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: form.toString(),
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      const data = (await callRes.json().catch(() => ({}))) as {
+        sid?: string;
+        status?: string;
+        code?: number;
+        message?: string;
+      };
+      if (!callRes.ok) {
+        res.status(502).json({
+          detail: data.message
+            ? `[${data.code || callRes.status}] ${data.message}`
+            : `Twilio rejected bridge call (HTTP ${callRes.status}).`,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        callSid: data.sid || '',
+        status: data.status || 'queued',
+        from: safeFrom,
+        agentPhone: safeAgent,
+        to: safeTo,
+      });
+    } catch (err) {
+      res.status(502).json({
+        detail: err instanceof Error ? err.message : 'Unable to reach Twilio REST API.',
       });
     }
   });
@@ -1183,8 +1824,11 @@ async function startServer() {
 
   // Twilio webhook HMAC-SHA1 signature verification (enforced whenever TWILIO_AUTH_TOKEN is set)
   const verifyTwilioSignature: express.RequestHandler = (req, res, next) => {
-    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-    if (!authToken) {
+    const tokens = [
+      (process.env.TWILIO_AUTH_TOKEN || '').trim(),
+      (process.env.TWILIO_SECONDARY_AUTH_TOKEN || '').trim(),
+    ].filter(Boolean);
+    if (tokens.length === 0) {
       next();
       return;
     }
@@ -1204,6 +1848,14 @@ async function startServer() {
     }
 
     const candidates = new Set<string>();
+    const addHostCandidates = (rawHostStr: string) => {
+      const cleaned = rawHostStr.split(',')[0].trim();
+      if (!cleaned) return;
+      const noPort443 = cleaned.replace(/:443$/, '');
+      candidates.add(`https://${noPort443}${req.originalUrl}`);
+      candidates.add(`https://${cleaned}${req.originalUrl}`);
+      candidates.add(`http://${cleaned}${req.originalUrl}`);
+    };
     const baseUrl = getRequestBaseUrl(req);
     if (baseUrl) {
       candidates.add(`${baseUrl}${req.originalUrl}`);
@@ -1211,12 +1863,8 @@ async function startServer() {
         candidates.add(`https://${baseUrl.slice('http://'.length)}${req.originalUrl}`);
       }
     }
-    const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || '')
-      .split(',')[0]
-      .trim();
-    if (rawHost) {
-      candidates.add(`https://${rawHost}${req.originalUrl}`);
-    }
+    addHostCandidates(String(req.headers['x-forwarded-host'] || ''));
+    addHostCandidates(String(req.get('host') || ''));
     const configuredAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
     if (configuredAppUrl) candidates.add(`${configuredAppUrl}${req.originalUrl}`);
 
@@ -1240,18 +1888,20 @@ async function startServer() {
 
     const providedBuf = Buffer.from(provided, 'utf8');
     let valid = false;
-    for (const url of candidates) {
-      const expected = crypto
-        .createHmac('sha1', authToken)
-        .update(`${url}${postParams}`, 'utf8')
-        .digest('base64');
-      const expectedBuf = Buffer.from(expected, 'utf8');
-      if (
-        expectedBuf.length === providedBuf.length &&
-        crypto.timingSafeEqual(expectedBuf, providedBuf)
-      ) {
-        valid = true;
-        break;
+    outer: for (const token of tokens) {
+      for (const url of candidates) {
+        const expected = crypto
+          .createHmac('sha1', token)
+          .update(`${url}${postParams}`, 'utf8')
+          .digest('base64');
+        const expectedBuf = Buffer.from(expected, 'utf8');
+        if (
+          expectedBuf.length === providedBuf.length &&
+          crypto.timingSafeEqual(expectedBuf, providedBuf)
+        ) {
+          valid = true;
+          break outer;
+        }
       }
     }
 
@@ -1265,7 +1915,7 @@ async function startServer() {
         path: req.originalUrl,
         statusCode: 403,
         signatureValid: false,
-        summary: 'Rejected: invalid X-Twilio-Signature header.',
+        summary: `Rejected: invalid X-Twilio-Signature (verify TWILIO_AUTH_TOKEN matches this Twilio account).`,
         payload: req.method === 'GET' ? req.query : req.body,
       });
       res.status(403).type('text/plain').send('Invalid Twilio signature.');
@@ -1302,27 +1952,13 @@ async function startServer() {
 
     const rawTo = typeof params.To === 'string' ? params.To.trim() : '';
     const safeTo = normalizeE164(rawTo);
-    const envCallerId = normalizeE164((process.env.TWILIO_CALLER_ID || '').trim());
     // Prefer explicit CallerId param (Voice SDK overrides From with "client:<identity>")
     const requestedCallerId =
       normalizeE164(typeof params.CallerId === 'string' ? params.CallerId : '') ||
       normalizeE164(typeof params.From === 'string' ? params.From : '');
 
     // Enforce that outbound caller ID belongs to this Twilio account (never pass placeholder 555 numbers)
-    let safeFrom = envCallerId;
-    if (requestedCallerId) {
-      if (requestedCallerId === envCallerId) {
-        safeFrom = requestedCallerId;
-      } else {
-        const verified = await getVerifiedTwilioCallerIds();
-        const verifiedNumbers = new Set(verified.numbers.map((n) => n.number));
-        if (verifiedNumbers.has(requestedCallerId)) {
-          safeFrom = requestedCallerId;
-        } else if (!safeFrom && verified.numbers[0]?.number) {
-          safeFrom = verified.numbers[0].number;
-        }
-      }
-    }
+    const safeFrom = await resolveVerifiedCallerId(requestedCallerId);
 
     // Twilio Console "Test call with Twilio Client" sends an empty To parameter
     if (!rawTo) {
@@ -1379,7 +2015,11 @@ async function startServer() {
     }
 
     const baseUrl = getRequestBaseUrl(req);
-    const statusCallbackAttr = baseUrl
+    const isPublicCallbackHost =
+      Boolean(baseUrl) &&
+      !/https?:\/\/ais-(dev|pre)-/i.test(baseUrl) &&
+      !/localhost|127\.0\.0\.1/i.test(baseUrl);
+    const statusCallbackAttr = isPublicCallbackHost
       ? ` statusCallback="${xmlEscape(`${baseUrl}/api/twilio/voice/status`)}" statusCallbackEvent="initiated ringing answered completed" statusCallbackMethod="POST"`
       : '';
     const recordAttr =
@@ -1481,6 +2121,218 @@ async function startServer() {
       res.status(204).end();
     }
   );
+
+  // Authenticated Twilio SMS history proxy (reads durable inbound/outbound messages from Twilio REST API)
+  app.get('/api/twilio/sms/messages', requireActiveAuth, async (req, res) => {
+    const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+    const defaultCallerId = normalizeE164((process.env.TWILIO_CALLER_ID || '').trim());
+
+    if (!accountSid || !authToken || !TWILIO_ACCOUNT_SID_RE.test(accountSid)) {
+      res.json({
+        configured: false,
+        mode: 'unconfigured',
+        defaultCallerId,
+        messages: [],
+      });
+      return;
+    }
+
+    const pageSize = Math.min(Math.max(Number(req.query.limit) || 100, 1), 100);
+    try {
+      const basicHeader = `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}`;
+      const smsRes = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages.json?PageSize=${pageSize}`,
+        {
+          headers: { Authorization: basicHeader },
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      const data = (await smsRes.json().catch(() => ({}))) as {
+        message?: string;
+        messages?: Array<{
+          sid?: string;
+          from?: string;
+          to?: string;
+          body?: string;
+          status?: string;
+          direction?: string;
+          error_code?: number | string | null;
+          error_message?: string | null;
+          date_sent?: string | null;
+          date_created?: string | null;
+        }>;
+      };
+
+      if (!smsRes.ok) {
+        res.status(502).json({
+          detail: data.message || `Twilio SMS history lookup failed (HTTP ${smsRes.status}).`,
+        });
+        return;
+      }
+
+      const messages = (data.messages || []).map((m) => {
+        const dirRaw = String(m.direction || '').toLowerCase();
+        const direction: 'inbound' | 'outbound' = dirRaw.includes('inbound')
+          ? 'inbound'
+          : 'outbound';
+        const tsRaw = m.date_sent || m.date_created || '';
+        const parsedDate = tsRaw ? new Date(tsRaw) : null;
+        const timestamp =
+          parsedDate && !Number.isNaN(parsedDate.getTime())
+            ? parsedDate.toISOString()
+            : new Date().toISOString();
+        const errCode = m.error_code ? String(m.error_code) : '';
+        const errMsg = m.error_message ? String(m.error_message) : '';
+        const errorMessage = errCode
+          ? `[${errCode}] ${errMsg || 'Delivery error'}`.slice(0, 300)
+          : errMsg.slice(0, 300);
+
+        return {
+          sid: String(m.sid || '').slice(0, 128),
+          direction,
+          from: normalizeE164(m.from || '') || String(m.from || '').slice(0, 40),
+          to: normalizeE164(m.to || '') || String(m.to || '').slice(0, 40),
+          body: String(m.body || '').slice(0, 1600),
+          status: String(m.status || (direction === 'inbound' ? 'received' : 'queued'))
+            .toLowerCase()
+            .slice(0, 40),
+          errorMessage,
+          timestamp,
+        };
+      });
+
+      res.json({
+        configured: true,
+        mode: 'twilio_live',
+        defaultCallerId,
+        messages,
+      });
+    } catch (err) {
+      res.status(502).json({
+        detail: err instanceof Error ? err.message : 'Unable to reach Twilio SMS API.',
+      });
+    }
+  });
+
+  // Authenticated two-way SMS reply sender via Twilio REST API
+  app.post('/api/twilio/sms/reply', requireActiveAuth, async (req, res) => {
+    const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+    if (!accountSid || !authToken || !TWILIO_ACCOUNT_SID_RE.test(accountSid)) {
+      res.status(503).json({ detail: 'Twilio SMS credentials are not configured on the server.' });
+      return;
+    }
+
+    const payload = (req.body || {}) as { to?: string; body?: string; from?: string };
+    const safeTo = normalizeE164(payload.to || '');
+    const safeBody = String(payload.body || '').trim();
+    if (!safeTo || safeTo.replace(/\D/g, '').length < 10) {
+      res.status(400).json({ detail: 'Enter a valid 10+ digit recipient phone number.' });
+      return;
+    }
+    if (!safeBody || safeBody.length > 1600) {
+      res.status(400).json({ detail: 'Reply message must be between 1 and 1,600 characters.' });
+      return;
+    }
+
+    const safeFrom = await resolveVerifiedCallerId(payload.from);
+    if (!safeFrom) {
+      res.status(503).json({ detail: 'No verified Twilio sender phone number is configured.' });
+      return;
+    }
+
+    const reqBase = getRequestBaseUrl(req);
+    const isPublicHost =
+      Boolean(reqBase) &&
+      !/https?:\/\/ais-(dev|pre)-/i.test(reqBase) &&
+      !/localhost|127\.0\.0\.1/i.test(reqBase);
+
+    const form = new URLSearchParams({
+      To: safeTo,
+      From: safeFrom,
+      Body: safeBody,
+    });
+    if (isPublicHost) {
+      form.set('StatusCallback', `${reqBase}/api/twilio/sms/status`);
+    }
+
+    try {
+      const basicHeader = `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}`;
+      const sendRes = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: basicHeader,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: form.toString(),
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      const data = (await sendRes.json().catch(() => ({}))) as {
+        sid?: string;
+        status?: string;
+        code?: number;
+        message?: string;
+        error_code?: number | string | null;
+        error_message?: string | null;
+        date_created?: string | null;
+      };
+      if (!sendRes.ok) {
+        res.status(502).json({
+          detail: data.message
+            ? `[${data.code || sendRes.status}] ${data.message}`
+            : `Twilio rejected SMS reply (HTTP ${sendRes.status}).`,
+        });
+        return;
+      }
+
+      const parsedDate = data.date_created ? new Date(data.date_created) : null;
+      const timestamp =
+        parsedDate && !Number.isNaN(parsedDate.getTime())
+          ? parsedDate.toISOString()
+          : new Date().toISOString();
+      const normalizedStatus = String(data.status || 'queued').toLowerCase();
+      const errorMessage = data.error_code
+        ? `[${String(data.error_code)}] ${String(data.error_message || 'Delivery error')}`.slice(0, 300)
+        : String(data.error_message || '').slice(0, 300);
+
+      recordTwilioWebhookEvent({
+        category: 'sms_status',
+        method: 'POST',
+        path: '/api/twilio/sms/reply',
+        statusCode: 200,
+        signatureValid: true,
+        summary: `Outbound reply to ${safeTo}: ${normalizedStatus}`,
+        payload: {
+          MessageSid: String(data.sid || ''),
+          From: safeFrom,
+          To: safeTo,
+          MessageStatus: normalizedStatus,
+        },
+      });
+
+      res.json({
+        ok: true,
+        message: {
+          sid: String(data.sid || ''),
+          direction: 'outbound' as const,
+          from: safeFrom,
+          to: safeTo,
+          body: safeBody,
+          status: normalizedStatus,
+          errorMessage,
+          timestamp,
+        },
+      });
+    } catch (err) {
+      res.status(502).json({
+        detail: err instanceof Error ? err.message : 'Unable to reach Twilio SMS API.',
+      });
+    }
+  });
 
   // Admin & manager endpoints to inspect or clear live Twilio webhook logs
   app.get('/api/twilio/webhook-logs', requireRole('admin', 'manager'), (req, res) => {

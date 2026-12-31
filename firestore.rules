@@ -1147,5 +1147,94 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update, delete: if false;
     }
+
+    // 13. Two-Way SMS Inbox Threads & Messages (Active workspace members read/write; Main Admin delete)
+    function isValidSmsThread(data) {
+      return data.keys().hasAll([
+          'phone', 'contactName', 'matchedLeadId', 'lastBody', 'lastDirection',
+          'lastStatus', 'lastMessageAt', 'unreadCount', 'optedOut', 'messageCount',
+          'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'phone', 'contactName', 'matchedLeadId', 'lastBody', 'lastDirection',
+          'lastStatus', 'lastMessageAt', 'unreadCount', 'optedOut', 'messageCount',
+          'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.phone is string && data.phone.size() >= 3 && data.phone.size() <= 40
+        && data.contactName is string && data.contactName.size() <= 160
+        && data.matchedLeadId is string && data.matchedLeadId.size() <= 128
+        && data.lastBody is string && data.lastBody.size() <= 1200
+        && data.lastDirection in ['inbound', 'outbound']
+        && data.lastStatus is string && data.lastStatus.size() <= 40
+        && data.lastMessageAt is string && data.lastMessageAt.size() <= 64
+        && data.unreadCount is int && data.unreadCount >= 0 && data.unreadCount <= 10000
+        && data.optedOut is bool
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 100000
+        && isValidId(data.updatedBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSmsThreadMessage(data) {
+      return data.keys().hasAll([
+          'threadId', 'direction', 'from', 'to', 'body', 'status',
+          'providerSid', 'sentBy', 'sentByName', 'errorMessage', 'timestamp', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'threadId', 'direction', 'from', 'to', 'body', 'status',
+          'providerSid', 'sentBy', 'sentByName', 'errorMessage', 'timestamp', 'createdAt'
+        ])
+        && isValidId(data.threadId)
+        && data.direction in ['inbound', 'outbound']
+        && data.from is string && data.from.size() >= 3 && data.from.size() <= 40
+        && data.to is string && data.to.size() >= 3 && data.to.size() <= 40
+        && data.body is string && data.body.size() <= 1600
+        && data.status in ['received', 'queued', 'sending', 'sent', 'delivered', 'undelivered', 'failed', 'read', 'accepted', 'scheduled', 'canceled']
+        && data.providerSid is string && data.providerSid.size() <= 128
+        && data.sentBy is string && data.sentBy.size() <= 128
+        && data.sentByName is string && data.sentByName.size() <= 120
+        && data.errorMessage is string && data.errorMessage.size() <= 300
+        && data.timestamp is string && data.timestamp.size() <= 64
+        && data.createdAt is timestamp;
+    }
+
+    match /smsThreads/{threadId} {
+      allow get: if isActiveMember() && isValidId(threadId);
+      allow list: if isActiveMember();
+      allow create: if isActiveMember()
+        && isValidId(threadId)
+        && isValidSmsThread(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isActiveMember()
+        && isValidId(threadId)
+        && isValidSmsThread(incoming())
+        && incoming().phone == existing().phone
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if isMainAdmin() && isValidId(threadId);
+
+      match /messages/{messageId} {
+        allow get: if isActiveMember() && isValidId(threadId) && isValidId(messageId);
+        allow list: if isActiveMember() && isValidId(threadId);
+        allow create: if isActiveMember()
+          && isValidId(threadId)
+          && isValidId(messageId)
+          && isValidSmsThreadMessage(incoming())
+          && incoming().threadId == threadId
+          && incoming().createdAt == request.time;
+        allow update: if isActiveMember()
+          && isValidId(threadId)
+          && isValidId(messageId)
+          && isValidSmsThreadMessage(incoming())
+          && incoming().threadId == existing().threadId
+          && incoming().providerSid == existing().providerSid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'errorMessage']);
+        allow delete: if isMainAdmin() && isValidId(threadId) && isValidId(messageId);
+      }
+    }
   }
 }

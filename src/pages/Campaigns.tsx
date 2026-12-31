@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Send,
   Sparkles,
@@ -17,6 +18,7 @@ import { useAuth } from '../lib/auth';
 import {
   deleteSmsCampaign,
   deleteSmsTemplate,
+  fetchBlockedDncPhones,
   fetchCampaignMessages,
   fetchLeads,
   fetchListContacts,
@@ -42,6 +44,7 @@ import {
   type SmsTemplateCategory,
 } from '../types';
 import { PageHeader } from '../components/PageHeader';
+import { SmsInboxPanel } from '../components/SmsInboxPanel';
 
 interface RecipientCandidate {
   id: string;
@@ -135,8 +138,20 @@ function exportDeliveryCsv(campaign: SmsCampaign, messages: SmsMessage[]) {
 
 export function Campaigns() {
   const { profile } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab: 'campaigns' | 'inbox' =
+    searchParams.get('tab') === 'inbox' ? 'inbox' : 'campaigns';
+
+  const setActiveTab = (tab: 'campaigns' | 'inbox') => {
+    const next = new URLSearchParams(searchParams);
+    if (tab === 'inbox') next.set('tab', 'inbox');
+    else next.delete('tab');
+    setSearchParams(next, { replace: true });
+  };
+
   const [lists, setLists] = useState<DialList[]>([]);
   const [leads, setLeads] = useState<Lead[]>([]);
+  const [dncPhones, setDncPhones] = useState<Set<string>>(() => new Set());
   const [campaigns, setCampaigns] = useState<SmsCampaign[]>([]);
   const [templates, setTemplates] = useState<SmsTemplate[]>([]);
   const [callerIds, setCallerIds] = useState<string[]>(['+1 (813) 555-0194']);
@@ -175,17 +190,26 @@ export function Campaigns() {
     if (!profile) return;
     setLoadingInit(true);
     try {
-      const [fetchedLists, fetchedLeads, fetchedCampaigns, fetchedTemplates, settings, tw] =
-        await Promise.all([
-          fetchLists(profile),
-          fetchLeads(profile),
-          fetchSmsCampaigns(profile),
-          fetchSmsTemplates(profile),
-          fetchWorkspaceSettings(),
-          fetchTwilioStatus().catch(() => null),
-        ]);
+      const [
+        fetchedLists,
+        fetchedLeads,
+        fetchedCampaigns,
+        fetchedTemplates,
+        settings,
+        tw,
+        blockedSet,
+      ] = await Promise.all([
+        fetchLists(profile),
+        fetchLeads(profile),
+        fetchSmsCampaigns(profile),
+        fetchSmsTemplates(profile),
+        fetchWorkspaceSettings(),
+        fetchTwilioStatus().catch(() => null),
+        fetchBlockedDncPhones(profile).catch(() => new Set<string>()),
+      ]);
       setLists(fetchedLists);
       setLeads(fetchedLeads);
+      setDncPhones(blockedSet);
       setCampaigns(fetchedCampaigns);
       setTemplates(fetchedTemplates);
       setSelectedListId((prev) =>
@@ -196,6 +220,9 @@ export function Campaigns() {
         setFromNumber((prev) =>
           settings.callerIds.includes(prev) ? prev : settings.defaultCallerId || settings.callerIds[0]
         );
+      } else if (tw?.defaultCallerId) {
+        setCallerIds([tw.defaultCallerId]);
+        setFromNumber(tw.defaultCallerId);
       }
       setTwilioLive(Boolean(tw?.checks?.accountSid && tw?.checks?.authToken));
     } catch (err) {
@@ -455,18 +482,59 @@ export function Campaigns() {
     <div className="space-y-6">
       <PageHeader
         title="Mass Text Marketing"
-        subtitle="Send personalized SMS broadcasts to your dialing lists or leads pipeline with automatic Do-Not-Call protection."
+        subtitle={
+          activeTab === 'inbox'
+            ? 'Read inbound SMS replies logged from Twilio and reply directly with automatic STOP and DNC compliance.'
+            : 'Send personalized SMS broadcasts to your dialing lists or leads pipeline with automatic Do-Not-Call protection.'
+        }
         actions={
-          <span className="text-xs font-medium text-slate-300 whitespace-nowrap">
-            {twilioLive ? (
-              <span className="text-emerald-400">Twilio SMS Live</span>
-            ) : (
-              <span className="text-amber-300">Simulator mode · Add Twilio secrets for live SMS</span>
-            )}
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-1 p-1 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => setActiveTab('campaigns')}
+                className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                  activeTab === 'campaigns'
+                    ? 'bg-[#8BF000]/15 text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Mass Campaigns
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('inbox')}
+                className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                  activeTab === 'inbox'
+                    ? 'bg-[#8BF000]/15 text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                SMS Inbox
+              </button>
+            </div>
+            <span className="text-xs font-medium text-slate-300 whitespace-nowrap">
+              {twilioLive ? (
+                <span className="text-emerald-400">Twilio SMS Live</span>
+              ) : (
+                <span className="text-amber-300">Simulator mode · Add Twilio secrets for live SMS</span>
+              )}
+            </span>
+          </div>
         }
       />
 
+      {activeTab === 'inbox' && profile ? (
+        <SmsInboxPanel
+          user={profile}
+          leads={leads}
+          dncPhones={dncPhones}
+          callerIds={callerIds}
+          defaultCallerId={fromNumber}
+          twilioLive={twilioLive}
+        />
+      ) : (
+      <>
       {/* 4-column KPI strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <div className="surface-panel px-5 py-4">
@@ -1073,6 +1141,8 @@ export function Campaigns() {
             )}
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );

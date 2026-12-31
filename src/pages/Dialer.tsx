@@ -157,6 +157,23 @@ export function Dialer() {
   const [callerIds, setCallerIds] = useState<string[]>(['+1 (813) 555-0194']);
   const [callerId, setCallerId] = useState('+1 (813) 555-0194');
   const [voiceMode, setVoiceMode] = useState<'twilio_live' | 'browser_softphone'>('browser_softphone');
+  const [callTransport, setCallTransport] = useState<'webrtc' | 'phone_bridge'>(() => {
+    try {
+      return window.localStorage.getItem('phonepro_call_transport') === 'phone_bridge'
+        ? 'phone_bridge'
+        : 'webrtc';
+    } catch {
+      return 'webrtc';
+    }
+  });
+  const [agentCallbackPhone, setAgentCallbackPhone] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('phonepro_agent_phone') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const [aiStyle, setAiStyle] = useState<AiProviderStyle>('gemini_conversational');
 
   // Multi-Line Power Dialer configuration
@@ -208,6 +225,22 @@ export function Dialer() {
     }
     softphoneAudio.stopRinging();
   }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('phonepro_call_transport', callTransport);
+    } catch {
+      // ignore storage errors
+    }
+  }, [callTransport]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('phonepro_agent_phone', agentCallbackPhone);
+    } catch {
+      // ignore storage errors
+    }
+  }, [agentCallbackPhone]);
 
   useEffect(() => {
     let active = true;
@@ -450,6 +483,7 @@ export function Dialer() {
     (listToUse: DialList, contact: Contact, call: CallLog) => {
       clearTimers();
       twilioVoiceClient.disconnect();
+      setVoiceError(null);
       setDispo(EMPTY_DISPO);
       setChecks(EMPTY_CHECKS);
       setCoachResult(null);
@@ -460,7 +494,9 @@ export function Dialer() {
       activeCallIdRef.current = call.id;
       setSession({ list: listToUse, contact, call });
       setPhase('ringing');
-      softphoneAudio.startRinging();
+      if (voiceMode !== 'twilio_live' || callTransport === 'webrtc') {
+        softphoneAudio.startRinging();
+      }
       focusElement('dialer-live-dock', { block: 'start', highlight: true, delayMs: 40 });
 
       if (profile) {
@@ -498,14 +534,70 @@ export function Dialer() {
       };
 
       if (voiceMode === 'twilio_live') {
+        if (callTransport === 'phone_bridge') {
+          if (agentCallbackPhone.replace(/\D/g, '').length < 10) {
+            clearTimers();
+            const msg = 'Enter your 10-digit callback phone number in the Phone Bridge field before dialing.';
+            setVoiceError(msg);
+            toast.error(msg);
+            setSession(null);
+            setPhase('idle');
+            void skipActiveContact(listToUse, contact, call).catch(() => undefined);
+            return;
+          }
+          void twilioVoiceClient
+            .placeBridgeCall({
+              to: contact.phone,
+              agentPhone: agentCallbackPhone,
+              from: callerId,
+            })
+            .then((res) => {
+              if (activeCallIdRef.current !== call.id) return;
+              toast.success(
+                `Ringing your phone (${res.agentPhone}) — answer to connect to ${contact.name || contact.phone}.`
+              );
+              setPhase('live');
+              void markCallInProgress(call.id).catch(() => undefined);
+              if (profile) {
+                void upsertAgentPresence(profile, {
+                  status: 'on_call',
+                  activeCallId: call.id,
+                  activeContactName: contact.name || contact.phone,
+                  activePhone: contact.phone,
+                  activeListName: listToUse.name,
+                  activeLineCount: lineCount,
+                  dialMode,
+                }).catch(() => undefined);
+              }
+            })
+            .catch((err) => {
+              if (activeCallIdRef.current !== call.id) return;
+              clearTimers();
+              const msg = err instanceof Error ? err.message : 'Unable to start Phone Bridge call.';
+              setVoiceError(msg);
+              toast.error(`Phone Bridge failed: ${msg}`);
+              setSession(null);
+              setPhase('idle');
+              void skipActiveContact(listToUse, contact, call).catch(() => undefined);
+            });
+          return;
+        }
+
         void twilioVoiceClient
           .connect({
             to: contact.phone,
             from: callerId,
             callId: call.id,
+            onRinging: (hasEarlyMedia) => {
+              if (activeCallIdRef.current !== call.id) return;
+              if (hasEarlyMedia) {
+                softphoneAudio.stopRinging();
+              }
+            },
             onAccept: () => {
               if (activeCallIdRef.current !== call.id) return;
               softphoneAudio.stopRinging();
+              setVoiceError(null);
               setHeld(false);
               setPhase('live');
               void markCallInProgress(call.id).catch(() => undefined);
@@ -543,24 +635,28 @@ export function Dialer() {
               }
             },
             onError: (msg) => {
+              if (activeCallIdRef.current !== call.id) return;
+              clearTimers();
+              setVoiceError(msg);
               toast.error(`Twilio Voice: ${msg}`);
             },
           })
           .catch((err) => {
             if (activeCallIdRef.current !== call.id) return;
-            toast.warning(
-              err instanceof Error
-                ? `Twilio unavailable (${err.message}). Using Browser Softphone.`
-                : 'Twilio unavailable. Using Browser Softphone.'
-            );
-            scheduleSimulatedAnswer();
+            clearTimers();
+            const msg = err instanceof Error ? err.message : 'Twilio Voice could not connect.';
+            setVoiceError(msg);
+            toast.error(`Call failed: ${msg}`);
+            setSession(null);
+            setPhase('idle');
+            void skipActiveContact(listToUse, contact, call).catch(() => undefined);
           });
         return;
       }
 
       scheduleSimulatedAnswer();
     },
-    [callerId, clearTimers, dialMode, lineCount, profile, voiceMode]
+    [agentCallbackPhone, callTransport, callerId, clearTimers, dialMode, lineCount, profile, voiceMode]
   );
 
   const dialNext = useCallback(
@@ -1454,8 +1550,41 @@ export function Dialer() {
                 size={14}
                 className={voiceMode === 'twilio_live' ? 'text-[#8BF000]' : 'text-[var(--text-muted)]'}
               />
-              {voiceMode === 'twilio_live' ? 'Twilio Live WebRTC' : 'Browser Softphone'}
+              {voiceMode === 'twilio_live'
+                ? callTransport === 'phone_bridge'
+                  ? 'Twilio Phone Bridge'
+                  : 'Twilio Live WebRTC'
+                : 'Browser Softphone'}
             </span>
+
+            {voiceMode === 'twilio_live' && (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+                <button
+                  type="button"
+                  disabled={isDialing}
+                  onClick={() => setCallTransport('webrtc')}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
+                    callTransport === 'webrtc'
+                      ? 'bg-[#8BF000] text-[#070A05]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Browser Mic
+                </button>
+                <button
+                  type="button"
+                  disabled={isDialing}
+                  onClick={() => setCallTransport('phone_bridge')}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
+                    callTransport === 'phone_bridge'
+                      ? 'bg-[#8BF000] text-[#070A05]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Phone Bridge
+                </button>
+              </div>
+            )}
 
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck size={14} className={enforceDnc ? 'text-[#8BF000]' : 'text-amber-500'} />
@@ -1558,6 +1687,68 @@ export function Dialer() {
         </div>
       </div>
 
+      {voiceMode === 'twilio_live' && callTransport === 'phone_bridge' && (
+        <div className="surface-panel p-3.5 border-[#8BF000]/35 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-[var(--text-secondary)]">
+            <span className="font-semibold text-[var(--text-primary)]">Phone Bridge Mode:</span>{' '}
+            Twilio rings your cell or desk phone first, then bridges you straight to the prospect (works even if browser microphone/WebRTC is blocked).
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="tel"
+              value={agentCallbackPhone}
+              onChange={(e) => setAgentCallbackPhone(e.target.value)}
+              placeholder="Your cell: +1 (555) 234-5678"
+              disabled={isDialing}
+              className="field-input font-mono text-xs !py-1.5 w-52"
+            />
+          </div>
+        </div>
+      )}
+
+      {voiceError && (
+        <div className="rounded-xl border border-rose-500/45 bg-rose-500/10 px-4 py-3 flex flex-wrap items-start justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <AlertTriangle size={16} className="text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <div className="font-bold text-rose-200">Outbound Call Error</div>
+              <div className="text-rose-100/90 break-words">{voiceError}</div>
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                {voiceMode === 'twilio_live' && callTransport !== 'phone_bridge' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCallTransport('phone_bridge');
+                      setVoiceError(null);
+                    }}
+                    className="font-semibold text-[#8BF000] hover:underline"
+                  >
+                    Switch to Phone Bridge Mode
+                  </button>
+                )}
+                <Link to="/settings" className="font-semibold text-sky-300 hover:underline">
+                  Open Settings → Verify Live Calling
+                </Link>
+                <Link
+                  to="/integrations?tab=twilio_logs"
+                  className="font-semibold text-sky-300 hover:underline"
+                >
+                  View Twilio Webhook Logs
+                </Link>
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setVoiceError(null)}
+            className="p-1 rounded-lg text-rose-300 hover:text-white"
+            aria-label="Dismiss call error"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
+
       {/* Main 12-column Dialer Grid */}
       <div className="grid lg:grid-cols-12 gap-5 items-start">
         {/* Left 8 columns: Live Dock, Disposition, Queue Manager, Qualification Script */}
@@ -1570,6 +1761,8 @@ export function Dialer() {
             seconds={seconds}
             muted={muted}
             held={held}
+            voiceMode={voiceMode}
+            callTransport={callTransport}
             onToggleMute={() =>
               setMuted((m) => {
                 const next = !m;

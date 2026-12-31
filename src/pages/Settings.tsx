@@ -61,6 +61,9 @@ export function Settings() {
   const [twilioVerify, setTwilioVerify] = useState<TwilioSetupVerification | null>(null);
   const [verifyingTwilio, setVerifyingTwilio] = useState(false);
   const [syncingTwimlApp, setSyncingTwimlApp] = useState(false);
+  const [syncingNumberWebhooks, setSyncingNumberWebhooks] = useState(false);
+  const [testCallTo, setTestCallTo] = useState('');
+  const [testingCall, setTestingCall] = useState(false);
   const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [integrationEnv, setIntegrationEnv] = useState<IntegrationEnvStatus | null>(null);
   const [refreshingSecrets, setRefreshingSecrets] = useState(false);
@@ -96,6 +99,40 @@ export function Settings() {
       toast.error(err instanceof Error ? err.message : 'Unable to update TwiML App URLs.');
     } finally {
       setSyncingTwimlApp(false);
+    }
+  };
+
+  const handleSyncNumberWebhooks = async () => {
+    setSyncingNumberWebhooks(true);
+    try {
+      const updated = await twilioVoiceClient.syncNumberSmsWebhooks();
+      const nums = updated.updated.map((u) => u.number).join(', ');
+      toast.success(
+        `Updated SMS webhook (POST) & cleared fallback on ${updated.updated.length} number(s): ${nums}.`
+      );
+      await handleVerifyTwilioSetup();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to update SMS webhooks.');
+    } finally {
+      setSyncingNumberWebhooks(false);
+    }
+  };
+
+  const handleSendTestCall = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (testCallTo.replace(/\D/g, '').length < 10) {
+      toast.error('Enter a 10+ digit phone number to receive the test call.');
+      return;
+    }
+    setTestingCall(true);
+    try {
+      const res = await twilioVoiceClient.placeTestCall(testCallTo);
+      toast.success(`Test call placed (${res.from} -> ${res.to}, status: ${res.status}).`);
+      void handleVerifyTwilioSetup();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Test call failed.');
+    } finally {
+      setTestingCall(false);
     }
   };
 
@@ -504,6 +541,26 @@ export function Settings() {
                     {twilio.statusCallbackUrl}
                   </code>
                 </div>
+                {twilio.smsInboundWebhookUrl && (
+                  <div className="space-y-1">
+                    <div className="font-semibold text-[var(--text-secondary)]">
+                      Phone Number Messaging Webhook URL (HTTP POST)
+                    </div>
+                    <code className="block px-3 py-2 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[var(--text-primary)] break-all select-all">
+                      {twilio.smsInboundWebhookUrl}
+                    </code>
+                  </div>
+                )}
+                {twilio.smsStatusCallbackUrl && (
+                  <div className="space-y-1">
+                    <div className="font-semibold text-[var(--text-secondary)]">
+                      SMS Status Callback URL (HTTP POST)
+                    </div>
+                    <code className="block px-3 py-2 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[var(--text-primary)] break-all select-all">
+                      {twilio.smsStatusCallbackUrl}
+                    </code>
+                  </div>
+                )}
                 {twilio.domainVerificationUrl && (
                   <div className="space-y-1">
                     <div className="font-semibold text-[var(--text-secondary)]">
@@ -545,14 +602,52 @@ export function Settings() {
                     Auto-Fix TwiML App URLs
                   </button>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => void handleSyncNumberWebhooks()}
+                  disabled={syncingNumberWebhooks || !twilio.configured}
+                  className="btn-secondary w-full text-xs justify-center"
+                >
+                  {syncingNumberWebhooks ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <RefreshCw size={14} className="text-[#8BF000]" />
+                  )}
+                  Auto-Fix Number SMS Webhooks
+                </button>
+
+                <form onSubmit={handleSendTestCall} className="flex flex-wrap gap-2">
+                  <input
+                    type="tel"
+                    value={testCallTo}
+                    onChange={(e) => setTestCallTo(e.target.value)}
+                    placeholder="Test call to your phone: +1 (555) 234-5678"
+                    className="field-input flex-1 min-w-[180px] font-mono text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={testingCall || !twilio.configured}
+                    className="btn-secondary text-xs shrink-0"
+                  >
+                    {testingCall ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : (
+                      <Phone size={14} className="text-[#8BF000]" />
+                    )}
+                    Send Test Call
+                  </button>
+                </form>
 
                 {twilioVerify && (
-                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2 text-[11px]">
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2.5 text-[11px]">
                     {[
                       { label: 'Twilio Account', item: twilioVerify.account },
                       { label: 'API Key & Secret', item: twilioVerify.apiKey },
                       { label: 'TwiML App Voice URL', item: twilioVerify.twimlApp },
                       { label: 'Verified Caller ID', item: twilioVerify.callerId },
+                      ...(twilioVerify.smsWebhook
+                        ? [{ label: 'SMS Inbound Webhook', item: twilioVerify.smsWebhook }]
+                        : []),
                     ].map(({ label, item }) => (
                       <div key={label} className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
@@ -568,6 +663,87 @@ export function Settings() {
                         </span>
                       </div>
                     ))}
+
+                    {twilioVerify.smsWebhook?.numbers && twilioVerify.smsWebhook.numbers.length > 0 && (
+                      <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+                        <div className="font-semibold text-[var(--text-primary)]">
+                          Twilio Number SMS Status ({twilioVerify.smsWebhook.numbers.length})
+                        </div>
+                        {twilioVerify.smsWebhook.numbers.map((num) => (
+                          <div key={num.sid || num.number} className="flex items-start justify-between gap-2 text-[10px]">
+                            <div className="min-w-0">
+                              <div className="font-mono font-semibold text-[var(--text-primary)]">
+                                {num.number}
+                              </div>
+                              <div className="text-[var(--text-muted)] break-all">
+                                {num.ok
+                                  ? `${num.smsUrl} (${num.smsMethod})`
+                                  : num.issue}
+                              </div>
+                            </div>
+                            <span
+                              className={`shrink-0 font-bold ${
+                                num.ok ? 'text-[#8BF000]' : 'text-amber-400'
+                              }`}
+                            >
+                              {num.ok ? 'Pass' : 'Fix'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {twilioVerify.recentAlerts && twilioVerify.recentAlerts.length > 0 && (
+                      <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+                        <div className="font-semibold text-amber-400">
+                          Recent Twilio Debugger Alerts ({twilioVerify.recentAlerts.length})
+                        </div>
+                        {twilioVerify.recentAlerts.map((alert, idx) => (
+                          <div
+                            key={`${alert.errorCode}-${idx}`}
+                            className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-2.5 py-1.5 space-y-0.5"
+                          >
+                            <div className="flex items-center justify-between gap-2 font-mono">
+                              <span className="font-bold text-amber-300">
+                                Error {alert.errorCode || 'N/A'}
+                              </span>
+                              <span className="text-[10px] text-[var(--text-muted)]">
+                                {alert.dateGenerated}
+                              </span>
+                            </div>
+                            <div className="text-[var(--text-primary)] break-words">
+                              {alert.alertText || 'No alert text provided.'}
+                            </div>
+                            {alert.requestUrl && (
+                              <div className="font-mono text-[10px] text-[var(--text-muted)] break-all">
+                                {alert.requestUrl}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {twilioVerify.recentCalls && twilioVerify.recentCalls.length > 0 && (
+                      <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+                        <div className="font-semibold text-[var(--text-primary)]">
+                          Recent Twilio Calls ({twilioVerify.recentCalls.length})
+                        </div>
+                        {twilioVerify.recentCalls.map((call) => (
+                          <div
+                            key={call.sid}
+                            className="flex items-center justify-between gap-2 font-mono text-[10px] text-[var(--text-secondary)]"
+                          >
+                            <span className="truncate">
+                              {call.from || 'client'} → {call.to || 'unknown'}
+                            </span>
+                            <span className="shrink-0 text-[var(--text-primary)] font-semibold">
+                              {call.status} ({call.duration}s)
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
