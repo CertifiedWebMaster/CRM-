@@ -686,7 +686,7 @@ async function startServer() {
         iss: apiKey,
         sub: accountSid,
         iat: now,
-        nbf: now,
+        nbf: now - 30,
         exp,
         grants: {
           identity: rawIdentity,
@@ -961,29 +961,40 @@ async function startServer() {
           friendly_name?: string;
           voice_url?: string;
           voice_method?: string;
+          status_callback?: string;
+          status_callback_method?: string;
           message?: string;
         };
         if (appRes.ok) {
           const voiceUrl = String(appBody.voice_url || '').trim();
           const voiceMethod = String(appBody.voice_method || 'POST').toUpperCase();
+          const statusCb = String(appBody.status_callback || '').trim();
           const hasPath = /\/api\/twilio\/voice\/?$/i.test(voiceUrl);
+          const isPrivatePreviewUrl = /https?:\/\/ais-(dev|pre)-/i.test(voiceUrl);
+          const statusCbWrong =
+            Boolean(statusCb) &&
+            (/\/api\/twilio\/voice\/?$/i.test(statusCb) || /https?:\/\/ais-(dev|pre)-/i.test(statusCb));
           const matchesHost =
             Boolean(voiceUrl) &&
             voiceUrl.replace(/\/+$/, '').toLowerCase() ===
               expectedVoiceUrl.replace(/\/+$/, '').toLowerCase();
           result.twimlApp = {
-            ok: Boolean(voiceUrl) && hasPath,
+            ok: Boolean(voiceUrl) && hasPath && !isPrivatePreviewUrl && !statusCbWrong,
             friendlyName: appBody.friendly_name,
             voiceUrl,
             voiceMethod,
             matchesCurrentHost: matchesHost,
             message: !voiceUrl
-              ? 'TwiML App Voice URL is empty. Set it to your /api/twilio/voice URL.'
-              : !hasPath
-                ? `TwiML App Voice URL (${voiceUrl}) does not end with /api/twilio/voice.`
-                : matchesHost
-                  ? `TwiML App points to this host (${voiceMethod}).`
-                  : `TwiML App points to ${voiceUrl} (${voiceMethod}) — verify this matches your active domain.`,
+              ? 'TwiML App Voice URL is empty. Set it to https://phonepro.ai.studio/api/twilio/voice.'
+              : isPrivatePreviewUrl
+                ? `TwiML App points to a private preview URL (${voiceUrl}) that redirects Twilio to login (302). Change it to https://phonepro.ai.studio/api/twilio/voice.`
+                : !hasPath
+                  ? `TwiML App Voice URL (${voiceUrl}) does not end with /api/twilio/voice.`
+                  : statusCbWrong
+                    ? `Status callback URL (${statusCb}) should be ${voiceUrl.replace(/\/+$/, '')}/status (not /api/twilio/voice).`
+                    : matchesHost
+                      ? `TwiML App points to this host (${voiceMethod}).`
+                      : `TwiML App points to ${voiceUrl} (${voiceMethod}) — verify this matches your active domain.`,
           };
         } else {
           result.twimlApp = {
@@ -1020,6 +1031,73 @@ async function startServer() {
     result.ok =
       result.account.ok && result.apiKey.ok && result.twimlApp.ok && result.callerId.ok;
     res.json(result);
+  });
+
+  // One-click admin sync to update the configured TwiML App's Voice, Fallback, and Status Callback URLs
+  app.post('/api/twilio/sync-twiml-app', requireRole('admin'), async (req, res) => {
+    const accountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const authToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
+    const twimlAppSid = (process.env.TWILIO_TWIML_APP_SID || '').trim();
+
+    if (!accountSid || !authToken || !twimlAppSid) {
+      res.status(503).json({
+        detail: 'TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_TWIML_APP_SID must be configured.',
+      });
+      return;
+    }
+
+    const reqBase = getRequestBaseUrl(req);
+    const safePublicBase =
+      reqBase && !/https?:\/\/ais-(dev|pre)-/i.test(reqBase) && !/localhost|127\.0\.0\.1/i.test(reqBase)
+        ? reqBase
+        : 'https://phonepro.ai.studio';
+    const voiceUrl = `${safePublicBase}/api/twilio/voice`;
+    const statusCallbackUrl = `${safePublicBase}/api/twilio/voice/status`;
+
+    try {
+      const basicHeader = `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}`;
+      const form = new URLSearchParams({
+        VoiceUrl: voiceUrl,
+        VoiceMethod: 'POST',
+        VoiceFallbackUrl: '',
+        StatusCallback: statusCallbackUrl,
+        StatusCallbackMethod: 'POST',
+      });
+      const updateRes = await fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Applications/${encodeURIComponent(twimlAppSid)}.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: basicHeader,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: form.toString(),
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      const data = (await updateRes.json().catch(() => ({}))) as {
+        friendly_name?: string;
+        voice_url?: string;
+        status_callback?: string;
+        message?: string;
+      };
+      if (!updateRes.ok) {
+        res.status(502).json({
+          detail: data.message || `Twilio rejected TwiML App update (HTTP ${updateRes.status}).`,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        friendlyName: data.friendly_name || twimlAppSid,
+        voiceUrl: data.voice_url || voiceUrl,
+        statusCallbackUrl: data.status_callback || statusCallbackUrl,
+      });
+    } catch (err) {
+      res.status(502).json({
+        detail: err instanceof Error ? err.message : 'Unable to reach Twilio API.',
+      });
+    }
   });
 
   type TwilioWebhookCategory = 'voice' | 'voice_status' | 'sms_inbound' | 'sms_status';
@@ -1146,7 +1224,17 @@ async function startServer() {
       req.method === 'POST' && req.body && typeof req.body === 'object'
         ? Object.keys(req.body)
             .sort()
-            .map((k) => `${k}${String((req.body as Record<string, unknown>)[k] ?? '')}`)
+            .map((k) => {
+              const val = (req.body as Record<string, unknown>)[k];
+              if (Array.isArray(val)) {
+                return [...val]
+                  .map((item) => String(item ?? ''))
+                  .sort()
+                  .map((item) => `${k}${item}`)
+                  .join('');
+              }
+              return `${k}${String(val ?? '')}`;
+            })
             .join('')
         : '';
 
@@ -1188,9 +1276,32 @@ async function startServer() {
 
   // TwiML Voice webhook for live Twilio Voice apps (supports both POST and GET)
   const handleTwimlVoice = async (req: express.Request, res: express.Response) => {
-    const params = req.method === 'GET' ? req.query : req.body || {};
+    const params = (req.method === 'GET' ? req.query : req.body || {}) as Record<string, unknown>;
     const sigValid = (process.env.TWILIO_AUTH_TOKEN || '').trim() ? true : null;
-    const safeTo = normalizeE164(typeof params.To === 'string' ? params.To : '');
+
+    // Gracefully handle Status Callback events if Twilio TwiML App Status Callback URL points here
+    const callStatus = String(params.CallStatus || '').toLowerCase();
+    const callbackSource = String(params.CallbackSource || '').toLowerCase();
+    if (
+      callbackSource === 'call-progress-events' ||
+      ['completed', 'busy', 'failed', 'no-answer', 'canceled'].includes(callStatus)
+    ) {
+      const duration = params.CallDuration ? ` · ${String(params.CallDuration)}s` : '';
+      recordTwilioWebhookEvent({
+        category: 'voice_status',
+        method: req.method,
+        path: req.originalUrl,
+        statusCode: 204,
+        signatureValid: sigValid,
+        summary: `Call status (${callStatus || 'event'}${duration}) — update Status Callback URL to /api/twilio/voice/status`,
+        payload: params,
+      });
+      res.status(204).end();
+      return;
+    }
+
+    const rawTo = typeof params.To === 'string' ? params.To.trim() : '';
+    const safeTo = normalizeE164(rawTo);
     const envCallerId = normalizeE164((process.env.TWILIO_CALLER_ID || '').trim());
     // Prefer explicit CallerId param (Voice SDK overrides From with "client:<identity>")
     const requestedCallerId =
@@ -1213,6 +1324,25 @@ async function startServer() {
       }
     }
 
+    // Twilio Console "Test call with Twilio Client" sends an empty To parameter
+    if (!rawTo) {
+      recordTwilioWebhookEvent({
+        category: 'voice',
+        method: req.method,
+        path: req.originalUrl,
+        statusCode: 200,
+        signatureValid: sigValid,
+        summary: 'Twilio Console test call connected (no destination number provided).',
+        payload: params,
+      });
+      res
+        .type('text/xml')
+        .send(
+          '<?xml version="1.0" encoding="UTF-8"?><Response><Say>PhonePro Voice webhook is connected and ready for outbound calls.</Say></Response>'
+        );
+      return;
+    }
+
     if (!safeTo || safeTo.replace(/\D/g, '').length < 10) {
       recordTwilioWebhookEvent({
         category: 'voice',
@@ -1220,7 +1350,7 @@ async function startServer() {
         path: req.originalUrl,
         statusCode: 200,
         signatureValid: sigValid,
-        summary: 'TwiML returned error: invalid destination phone number.',
+        summary: `TwiML returned error: invalid destination phone number (${rawTo}).`,
         payload: params,
       });
       res

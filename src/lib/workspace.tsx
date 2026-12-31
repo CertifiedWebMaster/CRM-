@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { useAuth } from './auth';
-import { isAdminUser } from './rbac';
+import { isActiveAccount, isAdminUser } from './rbac';
 import { fetchWorkspaceSettings, saveWorkspaceSettings } from './db';
 import { getTradeProfile, type TradeId, type TradeProfile } from './trades';
 import type { ComplianceSettings, WorkspaceSetting } from '../types';
@@ -58,7 +58,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(false);
 
   const refreshSettings = useCallback(async () => {
-    if (!profile) return;
+    if (!profile || !isActiveAccount(profile)) return;
     setLoading(true);
     try {
       const remote = await fetchWorkspaceSettings();
@@ -82,7 +82,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, [profile]);
 
   useEffect(() => {
-    if (profile) {
+    if (profile && isActiveAccount(profile)) {
       void refreshSettings();
     }
   }, [profile, refreshSettings]);

@@ -60,6 +60,7 @@ export function Settings() {
   const [twilio, setTwilio] = useState<TwilioStatusResponse | null>(null);
   const [twilioVerify, setTwilioVerify] = useState<TwilioSetupVerification | null>(null);
   const [verifyingTwilio, setVerifyingTwilio] = useState(false);
+  const [syncingTwimlApp, setSyncingTwimlApp] = useState(false);
   const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [integrationEnv, setIntegrationEnv] = useState<IntegrationEnvStatus | null>(null);
   const [refreshingSecrets, setRefreshingSecrets] = useState(false);
@@ -82,6 +83,19 @@ export function Settings() {
       toast.error(err instanceof Error ? err.message : 'Unable to verify Twilio setup.');
     } finally {
       setVerifyingTwilio(false);
+    }
+  };
+
+  const handleSyncTwimlApp = async () => {
+    setSyncingTwimlApp(true);
+    try {
+      const updated = await twilioVoiceClient.syncTwimlApp();
+      toast.success(`Updated TwiML App (${updated.friendlyName}) Voice & Status Callback URLs.`);
+      await handleVerifyTwilioSetup();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to update TwiML App URLs.');
+    } finally {
+      setSyncingTwimlApp(false);
     }
   };
 
@@ -476,10 +490,18 @@ export function Settings() {
               <div className="space-y-2.5 pt-2 border-t border-[var(--border-subtle)] text-[11px]">
                 <div className="space-y-1">
                   <div className="font-semibold text-[var(--text-secondary)]">
-                    TwiML App Voice Request URL
+                    TwiML App Voice Request URL (HTTP POST)
                   </div>
                   <code className="block px-3 py-2 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[var(--text-primary)] break-all select-all">
                     {twilio.voiceWebhookUrl}
+                  </code>
+                </div>
+                <div className="space-y-1">
+                  <div className="font-semibold text-[var(--text-secondary)]">
+                    TwiML App Status Callback URL (HTTP POST)
+                  </div>
+                  <code className="block px-3 py-2 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] font-mono text-[var(--text-primary)] break-all select-all">
+                    {twilio.statusCallbackUrl}
                   </code>
                 </div>
                 {twilio.domainVerificationUrl && (
@@ -495,19 +517,34 @@ export function Settings() {
               </div>
 
               <div className="pt-2 border-t border-[var(--border-subtle)] space-y-3">
-                <button
-                  type="button"
-                  onClick={() => void handleVerifyTwilioSetup()}
-                  disabled={verifyingTwilio || !twilio.configured}
-                  className="btn-secondary w-full text-xs justify-center"
-                >
-                  {verifyingTwilio ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <ShieldCheck size={14} className="text-[#8BF000]" />
-                  )}
-                  Verify Live Outbound Calling
-                </button>
+                <div className="grid sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleVerifyTwilioSetup()}
+                    disabled={verifyingTwilio || !twilio.configured}
+                    className="btn-secondary w-full text-xs justify-center"
+                  >
+                    {verifyingTwilio ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : (
+                      <ShieldCheck size={14} className="text-[#8BF000]" />
+                    )}
+                    Verify Live Calling
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncTwimlApp()}
+                    disabled={syncingTwimlApp || !twilio.configured}
+                    className="btn-primary w-full text-xs justify-center"
+                  >
+                    {syncingTwimlApp ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : (
+                      <RefreshCw size={14} />
+                    )}
+                    Auto-Fix TwiML App URLs
+                  </button>
+                </div>
 
                 {twilioVerify && (
                   <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 space-y-2 text-[11px]">

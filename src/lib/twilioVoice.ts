@@ -61,10 +61,25 @@ class TwilioVoiceClient {
 
   private formatTwilioError(err: unknown, fallback: string): string {
     if (!err || typeof err !== 'object') return typeof err === 'string' ? err : fallback;
-    const obj = err as { code?: number | string; message?: string };
-    const code = obj.code ? `[${obj.code}] ` : '';
-    const msg = obj.message || fallback;
-    return `${code}${msg}`;
+    const obj = err as {
+      code?: number | string;
+      message?: string;
+      description?: string;
+      explanation?: string;
+      originalError?: { message?: string; code?: number | string };
+    };
+    const numericCode = Number(obj.code || obj.originalError?.code || 0);
+    const code = numericCode ? `[${numericCode}] ` : '';
+    const detail =
+      obj.originalError?.message ||
+      obj.description ||
+      obj.message ||
+      obj.explanation ||
+      fallback;
+    if (numericCode === 31005 || /ConnectionError/i.test(String(obj.message || ''))) {
+      return `${code}${detail} — Confirm your TwiML App Voice URL points to your public domain (https://phonepro.ai.studio/api/twilio/voice, not ais-dev/ais-pre) and that all Twilio keys belong to the same account.`;
+    }
+    return `${code}${detail}`;
   }
 
   private async fetchAuthHeader(): Promise<Record<string, string>> {
@@ -96,7 +111,7 @@ class TwilioVoiceClient {
       const device = new Device(token, {
         codecPreferences: [Call.Codec.Opus, Call.Codec.PCMU],
         closeProtection: true,
-        logLevel: 1,
+        logLevel: 3,
       });
       device.on('tokenWillExpire', () => {
         void this.fetchToken()
@@ -107,7 +122,7 @@ class TwilioVoiceClient {
         const msg = this.formatTwilioError(err, 'Twilio Device error.');
         console.warn('Twilio Device error:', msg);
         const code = err && typeof err === 'object' && 'code' in err ? Number(err.code) : 0;
-        if (code === 31204 || code === 31205 || code === 31201) {
+        if (code === 31204 || code === 31205 || code === 31201 || code === 31005) {
           try {
             device.destroy();
           } catch {
@@ -224,6 +239,26 @@ class TwilioVoiceClient {
       throw new Error(data.detail || `Verification failed (HTTP ${res.status}).`);
     }
     return (await res.json()) as TwilioSetupVerification;
+  }
+
+  async syncTwimlApp(): Promise<{
+    ok: boolean;
+    friendlyName: string;
+    voiceUrl: string;
+    statusCallbackUrl: string;
+  }> {
+    const headers = await this.fetchAuthHeader();
+    const res = await fetch('/api/twilio/sync-twiml-app', { method: 'POST', headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `Unable to update TwiML App (HTTP ${res.status}).`);
+    }
+    return data as {
+      ok: boolean;
+      friendlyName: string;
+      voiceUrl: string;
+      statusCallbackUrl: string;
+    };
   }
 
   async fetchWebhookLogs(params?: {
